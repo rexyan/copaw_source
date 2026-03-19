@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-branches
-"""Telegram channel: Bot API with polling; receive/send via chat_id."""
+"""Telegram 频道模块：使用 Bot API 的轮询模式；通过 chat_id 接收和发送消息。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from agentscope_runtime.engine.schemas.agent_schemas import (
+    AudioContent,
+    ContentType,
+    FileContent,
+    ImageContent,
+    TextContent,
+    VideoContent,
+)
 from telegram import BotCommand
 from telegram.constants import ParseMode
 from telegram.error import (
@@ -23,42 +31,39 @@ from telegram.error import (
     TimedOut,
 )
 
-from agentscope_runtime.engine.schemas.agent_schemas import (
-    TextContent,
-    ImageContent,
-    VideoContent,
-    AudioContent,
-    FileContent,
-    ContentType,
-)
-
 from ....config.config import TelegramConfig as TelegramChannelConfig
 from ....constant import WORKING_DIR
-from .format_html import markdown_to_telegram_html
-from ..utils import file_url_to_local_path
 from ..base import (
     BaseChannel,
     OnReplySent,
-    ProcessHandler,
     OutgoingContentPart,
+    ProcessHandler,
 )
+from ..utils import file_url_to_local_path
+from .format_html import markdown_to_telegram_html
 
 logger = logging.getLogger(__name__)
 
+# Telegram 消息的最大长度限制
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+# 发送时的分块大小
 TELEGRAM_SEND_CHUNK_SIZE = 4000
-TELEGRAM_MAX_FILE_SIZE_BYTES = (
-    50 * 1024 * 1024
-)  # 50 MB – Telegram bot upload limit
+# Telegram 机器人上传文件的限制（50 MB）
+TELEGRAM_MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
 
+# 默认媒体文件存储目录
 _DEFAULT_MEDIA_DIR = WORKING_DIR / "media" / "telegram"
+# 输入状态指示器（Typing）的超时时间
 _TYPING_TIMEOUT_S = 180
 
+# 重新连接的相关参数
 _RECONNECT_INITIAL_S = 2.0
 _RECONNECT_MAX_S = 30.0
 _RECONNECT_FACTOR = 1.8
+# 轮询状态监控间隔
 _POLL_WATCHDOG_INTERVAL_S = 30
 
+# Telegram 媒体属性到运行时内容类型的映射
 _MEDIA_ATTRS: list[tuple[str, type, Any, str]] = [
     ("document", FileContent, ContentType.FILE, "file_url"),
     ("video", VideoContent, ContentType.VIDEO, "video_url"),
@@ -68,11 +73,11 @@ _MEDIA_ATTRS: list[tuple[str, type, Any, str]] = [
 
 
 class _FileTooLargeError(Exception):
-    """Raised when a local media file exceeds Telegram's upload size limit."""
+    """当本地媒体文件超过 Telegram 上传限制时抛出的异常。"""
 
 
 class _MediaFileUnavailableError(Exception):
-    """Raised when a media file cannot be found or resolved."""
+    """当媒体文件找不到或无法解析时抛出的异常。"""
 
 
 async def _download_telegram_file(
@@ -82,16 +87,16 @@ async def _download_telegram_file(
     media_dir: Path,
     filename_hint: str = "",
 ) -> Optional[str]:
-    """Download a Telegram file to local media_dir; return local path.
+    """下载 Telegram 文件到本地媒体目录，并返回本地路径。
 
-    Never exposes the bot token in the returned path.
+    注意：返回的路径中不会暴露 Bot Token。
     """
     try:
         from telegram.error import TelegramError
 
         tg_file = await bot.get_file(file_id)
     except TelegramError:
-        logger.exception("telegram: get_file failed for file_id=%s", file_id)
+        logger.exception("telegram: 获取文件失败 file_id=%s", file_id)
         return None
 
     try:
@@ -102,12 +107,13 @@ async def _download_telegram_file(
             suffix = Path(file_path).suffix
         if filename_hint and not suffix:
             suffix = Path(filename_hint).suffix
+        # 生成随机文件名以防冲突
         local_name = f"{uuid.uuid4().hex[:12]}{suffix or '.bin'}"
         local_path = media_dir / local_name
         await tg_file.download_to_drive(str(local_path))
         return str(local_path)
     except Exception:
-        logger.exception("telegram: download failed for file_id=%s", file_id)
+        logger.exception("telegram: 下载文件失败 file_id=%s", file_id)
         return None
 
 
@@ -117,23 +123,23 @@ async def _resolve_telegram_file_url(
     file_id: str,
     bot_token: str,
 ) -> str:
-    """Resolve the remote URL for a Telegram file.
+    """解析 Telegram 文件的远程 URL。
 
-    Returns the file URL (either Telegram API URL or external URL).
-    Never exposes the bot token in the returned URL.
+    返回文件 URL（可能是 Telegram API URL 或外部 URL）。
     """
     try:
         from telegram.error import TelegramError
 
         tg_file = await bot.get_file(file_id)
     except TelegramError:
-        logger.exception("telegram: get_file failed for file_id=%s", file_id)
+        logger.exception("telegram: 获取文件失败 file_id=%s", file_id)
         return ""
     file_path = getattr(tg_file, "file_path", None) or ""
     if not file_path:
         return ""
     if file_path.startswith("http"):
         return file_path
+    # 构造下载链接
     return f"https://api.telegram.org/file/bot{bot_token}/{file_path}"
 
 
@@ -143,9 +149,9 @@ async def _build_content_parts_from_message(
     bot: Any,
     media_dir: Path,
 ) -> tuple[list, bool, bool]:
-    """Build runtime content_parts from Telegram message.
+    """从 Telegram 消息中构建运行时内容部分 (content_parts)。
 
-    Returns (content_parts, has_bot_command, is_bot_mentioned).
+    返回 (content_parts, has_bot_command, is_bot_mentioned)。
     """
     message = getattr(update, "message", None) or getattr(
         update,
@@ -155,9 +161,7 @@ async def _build_content_parts_from_message(
         return [], False, False
 
     content_parts: list[Any] = []
-    text = (
-        getattr(message, "text", None) or getattr(message, "caption") or ""
-    ).strip()
+    text = (getattr(message, "text", None) or getattr(message, "caption") or "").strip()
 
     entities = (
         getattr(message, "entities", None)
@@ -168,6 +172,7 @@ async def _build_content_parts_from_message(
     is_bot_mentioned = False
     bot_username = getattr(bot, "username", None) or ""
 
+    # 解析消息实体（如命令和提及）
     if entities:
         for entity in entities:
             etype = getattr(entity, "type", None)
@@ -186,6 +191,7 @@ async def _build_content_parts_from_message(
                 ) == str(bot.id):
                     is_bot_mentioned = True
 
+    # 如果被提及，从文本中移除机器人用户名
     if is_bot_mentioned and bot_username and text:
         text = re.sub(
             rf"@{re.escape(bot_username)}\b",
@@ -197,9 +203,10 @@ async def _build_content_parts_from_message(
     if text:
         content_parts.append(TextContent(type=ContentType.TEXT, text=text))
 
+    # 处理图片
     photo = getattr(message, "photo", None)
     if photo and len(photo) > 0:
-        largest = photo[-1]
+        largest = photo[-1]  # 获取分辨率最高的图片
         file_id = getattr(largest, "file_id", None)
         if file_id:
             local_path = await _download_telegram_file(
@@ -214,6 +221,7 @@ async def _build_content_parts_from_message(
                     ImageContent(type=ContentType.IMAGE, image_url=file_url),
                 )
 
+    # 处理其他媒体类型（文件、视频、语音等）
     for attr_name, content_cls, content_type, url_field in _MEDIA_ATTRS:
         media_obj = getattr(message, attr_name, None)
         if not media_obj:
@@ -238,7 +246,7 @@ async def _build_content_parts_from_message(
 
 
 def _message_meta(update: Any) -> dict:
-    """Extract chat_id, user_id, etc. from Telegram update."""
+    """从 Telegram 更新中提取 chat_id, user_id 等元数据。"""
     message = getattr(update, "message", None) or getattr(
         update,
         "edited_message",
@@ -262,7 +270,7 @@ def _message_meta(update: Any) -> dict:
 
 
 class TelegramChannel(BaseChannel):
-    """Telegram channel: Bot API polling; session_id = telegram:{chat_id}."""
+    """Telegram 频道类：通过 Bot API 轮询处理消息；session_id 格式为 telegram:{chat_id}。"""
 
     channel = "telegram"
     uses_manager_queue = True
@@ -288,6 +296,7 @@ class TelegramChannel(BaseChannel):
         deny_message: str = "",
         require_mention: bool = False,
     ):
+        """初始化 Telegram 频道。"""
         super().__init__(
             process,
             on_reply_sent=on_reply_sent,
@@ -315,24 +324,27 @@ class TelegramChannel(BaseChannel):
         self._typing_tasks: dict[str, asyncio.Task] = {}
         self._task: Optional[asyncio.Task] = None
         self._application = None
+
+        # 构建应用实例
         if self.enabled and self._bot_token:
             try:
                 self._application = self._build_application()
                 logger.info(
-                    "telegram: channel initialized (polling will start)",
+                    "telegram: 频道已初始化（轮询即将开始）",
                 )
             except Exception:
-                logger.exception("telegram: failed to build application")
+                logger.exception("telegram: 构建应用失败")
                 self._application = None
         else:
             if self.enabled and not self._bot_token:
-                logger.info("telegram: channel disabled (bot_token empty)")
+                logger.info("telegram: 频道已禁用（bot_token 为空）")
             elif not self.enabled:
                 logger.debug(
-                    "telegram: channel disabled (enabled=false in config)",
+                    "telegram: 频道已禁用（配置中 enabled=false）",
                 )
 
     def _build_application(self):
+        """构建 Telegram Application 实例。"""
         from telegram import Update
         from telegram.ext import (
             Application,
@@ -342,6 +354,7 @@ class TelegramChannel(BaseChannel):
         )
 
         def proxy_url() -> Optional[str]:
+            """根据配置构建代理 URL。"""
             if not self._http_proxy:
                 return None
             if self._http_proxy_auth:
@@ -362,6 +375,7 @@ class TelegramChannel(BaseChannel):
             update: Update,
             context: ContextTypes.DEFAULT_TYPE,
         ) -> None:
+            """处理接收到的更新消息。"""
             if not update.message and not getattr(
                 update,
                 "edited_message",
@@ -378,7 +392,7 @@ class TelegramChannel(BaseChannel):
                 media_dir=self._media_dir,
             )
             if not content_parts:
-                logger.debug("telegram: ignore non-content message")
+                logger.debug("telegram: 忽略无内容的消息")
                 return
             meta = _message_meta(update)
             if has_bot_command:
@@ -394,13 +408,14 @@ class TelegramChannel(BaseChannel):
             sender_id = str(getattr(user, "id", "")) if user else chat_id
             is_group = meta.get("is_group", False)
 
+            # 权限检查
             allowed, error_msg = self._check_allowlist(
                 sender_id,
                 is_group,
             )
             if not allowed:
                 logger.info(
-                    "telegram allowlist blocked: sender=%s is_group=%s",
+                    "telegram 白名单拦截: sender=%s is_group=%s",
                     sender_id,
                     is_group,
                 )
@@ -411,7 +426,7 @@ class TelegramChannel(BaseChannel):
                     )
                 except Exception:
                     logger.debug(
-                        "telegram reject failed chat_id=%s",
+                        "telegram 拒绝访问消息发送失败 chat_id=%s",
                         chat_id,
                     )
                 return
@@ -429,7 +444,7 @@ class TelegramChannel(BaseChannel):
                 self._start_typing(chat_id)
                 self._enqueue(native)
             else:
-                logger.warning("telegram: _enqueue not set, message dropped")
+                logger.warning("telegram: _enqueue 未设置，消息已丢弃")
 
         app.add_handler(MessageHandler(filters.ALL, handle_message))
         return app
@@ -439,10 +454,9 @@ class TelegramChannel(BaseChannel):
         session_id: str,
         content_parts: list[Any],
     ) -> tuple[bool, list[Any]]:
-        """Process media-only Telegram messages without waiting for text."""
+        """立即处理仅包含媒体的 Telegram 消息，不等待文本。"""
         has_media = any(
-            getattr(part, "type", None)
-            not in (ContentType.TEXT, ContentType.REFUSAL)
+            getattr(part, "type", None) not in (ContentType.TEXT, ContentType.REFUSAL)
             for part in content_parts
         )
         if has_media:
@@ -456,6 +470,7 @@ class TelegramChannel(BaseChannel):
         process: ProcessHandler,
         on_reply_sent: OnReplySent = None,
     ) -> "TelegramChannel":
+        """从环境变量创建频道实例。"""
         import os
 
         allow_from_env = os.getenv("TELEGRAM_ALLOW_FROM", "")
@@ -491,6 +506,7 @@ class TelegramChannel(BaseChannel):
         filter_thinking: bool = False,
         workspace_dir: Path | None = None,
     ) -> "TelegramChannel":
+        """从配置对象或字典创建频道实例。"""
         if isinstance(config, dict):
             c = config
         else:
@@ -524,7 +540,7 @@ class TelegramChannel(BaseChannel):
         )
 
     def _chunk_text(self, text: str) -> list[str]:
-        """Split text into chunks under Telegram's message length limit."""
+        """按照 Telegram 消息长度限制对文本进行分块。"""
         if not text or len(text) <= TELEGRAM_SEND_CHUNK_SIZE:
             return [text] if text else []
         chunks: list[str] = []
@@ -534,6 +550,7 @@ class TelegramChannel(BaseChannel):
                 chunks.append(rest)
                 break
             chunk = rest[:TELEGRAM_SEND_CHUNK_SIZE]
+            # 尽量在换行或空格处截断
             last_nl = chunk.rfind("\n")
             if last_nl > TELEGRAM_SEND_CHUNK_SIZE // 2:
                 chunk = chunk[: last_nl + 1]
@@ -550,7 +567,7 @@ class TelegramChannel(BaseChannel):
         chat_id: str,
         action: str = "typing",
     ) -> None:
-        """Send chat action (typing, uploading_photo, etc.) to Telegram."""
+        """向 Telegram 发送聊天动作（如 typing, uploading_photo 等）。"""
         if not self.enabled or not self._application:
             return
         bot = self._application.bot
@@ -560,12 +577,12 @@ class TelegramChannel(BaseChannel):
             await bot.send_chat_action(chat_id=chat_id, action=action)
         except Exception:
             logger.debug(
-                "telegram send_chat_action failed for chat_id=%s",
+                "telegram send_chat_action 失败 chat_id=%s",
                 chat_id,
             )
 
     def _start_typing(self, chat_id: str) -> None:
-        """Start the typing indicator loop for a chat."""
+        """启动特定聊天的“正在输入”状态循环。"""
         if not self._show_typing:
             return
         self._stop_typing(chat_id)
@@ -574,13 +591,13 @@ class TelegramChannel(BaseChannel):
         )
 
     def _stop_typing(self, chat_id: str) -> None:
-        """Stop the typing indicator for a chat."""
+        """停止特定聊天的“正在输入”状态。"""
         task = self._typing_tasks.pop(chat_id, None)
         if task and not task.done():
             task.cancel()
 
     async def _typing_loop(self, chat_id: str) -> None:
-        """Repeatedly send 'typing' action every 4s until cancelled."""
+        """每 4 秒发送一次 'typing' 动作，直到被取消。"""
         try:
             deadline = asyncio.get_event_loop().time() + _TYPING_TIMEOUT_S
             while self._application:
@@ -600,14 +617,14 @@ class TelegramChannel(BaseChannel):
         text: str,
         meta: Optional[dict] = None,
     ) -> None:
-        """Send text to chat_id (to_handle or meta['chat_id'])."""
+        """向指定 chat_id 发送文本消息。"""
         if not self.enabled or not self._application:
             return
         if meta is None:
             meta = {}
         chat_id = meta.get("chat_id") or to_handle
         if not chat_id:
-            logger.warning("telegram send: no chat_id in to_handle or meta")
+            logger.warning("telegram send: to_handle 或 meta 中未找到 chat_id")
             return
         bot = self._application.bot
         if not bot:
@@ -616,6 +633,7 @@ class TelegramChannel(BaseChannel):
         self._stop_typing(chat_id)
         chunks = self._chunk_text(text)
         for chunk in chunks:
+            # 将 Markdown 转换为 Telegram HTML
             html_chunk = markdown_to_telegram_html(chunk)
             try:
                 kwargs = {
@@ -627,8 +645,9 @@ class TelegramChannel(BaseChannel):
                     kwargs["message_thread_id"] = message_thread_id
                 await bot.send_message(**kwargs)
             except BadRequest as exc:
+                # HTML 渲染失败时，回退到纯文本
                 logger.warning(
-                    "telegram HTML send failed, trying plain text: %s",
+                    "telegram HTML 发送失败，尝试纯文本: %s",
                     exc,
                 )
                 try:
@@ -643,10 +662,10 @@ class TelegramChannel(BaseChannel):
                         kwargs["message_thread_id"] = message_thread_id
                     await bot.send_message(**kwargs)
                 except Exception:
-                    logger.exception("telegram send_message fallback failed")
+                    logger.exception("telegram send_message 回退机制失败")
                     return
             except Exception:
-                logger.exception("telegram send_message failed")
+                logger.exception("telegram send_message 失败")
                 return
 
     async def send_media(  # pylint: disable=too-many-statements
@@ -655,14 +674,14 @@ class TelegramChannel(BaseChannel):
         part: OutgoingContentPart,
         meta: Optional[dict] = None,
     ) -> None:
-        """Send a media part (image, video, audio, file) to chat_id."""
+        """向指定 chat_id 发送媒体内容（图片、视频、音频、文件）。"""
         if not self.enabled or not self._application:
             return
         meta = meta or {}
         chat_id = meta.get("chat_id") or to_handle
         if not chat_id:
             logger.warning(
-                "telegram send_media: no chat_id in to_handle or meta",
+                "telegram send_media: to_handle 或 meta 中未找到 chat_id",
             )
             return
         bot = self._application.bot
@@ -714,57 +733,56 @@ class TelegramChannel(BaseChannel):
                     message_thread_id=message_thread_id,
                 )
         except _FileTooLargeError as exc:
-            logger.warning("telegram send_media: file too large: %s", exc)
+            logger.warning("telegram send_media: 文件过大: %s", exc)
             await self.send(to_handle, str(exc), meta)
         except _MediaFileUnavailableError as exc:
-            logger.warning("telegram send_media: file unavailable: %s", exc)
+            logger.warning("telegram send_media: 文件不可用: %s", exc)
             await self.send(to_handle, str(exc), meta)
         except BadRequest as exc:
-            logger.warning("telegram send_media: bad request: %s", exc)
+            logger.warning("telegram send_media: 错误请求: %s", exc)
             await self.send(
                 to_handle,
-                f"Telegram rejected the file: {exc}",
+                f"Telegram 拒绝了该文件: {exc}",
                 meta,
             )
         except TimedOut as exc:
-            logger.warning("telegram send_media: timed out: %s", exc)
+            logger.warning("telegram send_media: 超时: %s", exc)
             await self.send(
                 to_handle,
-                "File upload timed out. "
-                "The file may be too large (Telegram bot limit: 50 MB).",
+                "文件上传超时。文件可能过大（Telegram 机器人限制为 50 MB）。",
                 meta,
             )
         except RetryAfter as exc:
-            logger.warning("telegram send_media: rate limited: %s", exc)
+            logger.warning("telegram send_media: 被限流: %s", exc)
             await self.send(
                 to_handle,
-                f"Too many requests. Please try again later. ({exc})",
+                f"请求过多，请稍后再试 ({exc})",
                 meta,
             )
         except Forbidden as exc:
-            logger.warning("telegram send_media: forbidden: %s", exc)
+            logger.warning("telegram send_media: 禁止访问: %s", exc)
             await self.send(
                 to_handle,
-                "The bot does not have permission to send media in this chat.",
+                "机器人没有在该聊天中发送媒体内容的权限。",
                 meta,
             )
         except NetworkError as exc:
-            logger.warning("telegram send_media: network error: %s", exc)
+            logger.warning("telegram send_media: 网络错误: %s", exc)
             await self.send(
                 to_handle,
-                "Network error. Failed to send file, please try again later.",
+                "网络错误，文件发送失败，请稍后再试。",
                 meta,
             )
         except OSError as exc:
-            logger.warning("telegram send_media: OS error: %s", exc)
+            logger.warning("telegram send_media: 系统错误: %s", exc)
             error_detail = str(exc) or repr(exc)
             await self.send(
                 to_handle,
-                f"Failed to read the file, cannot send ({error_detail}).",
+                f"无法读取文件，无法发送 ({error_detail})。",
                 meta,
             )
         except Exception:
-            logger.exception("telegram send_media failed")
+            logger.exception("telegram send_media 失败")
 
     async def _send_media_value(
         self,
@@ -776,20 +794,22 @@ class TelegramChannel(BaseChannel):
         payload_name: str,
         message_thread_id: Optional[int],
     ) -> None:
-        """Send media from URL or local file path."""
+        """从 URL 或本地路径发送媒体。"""
         if not value:
             return
+        # 处理本地文件
         if isinstance(value, str) and value.startswith("file://"):
             raw_path = file_url_to_local_path(value)
             if not raw_path:
                 logger.warning(
-                    "telegram: could not resolve file URL: %s",
+                    "telegram: 无法解析文件 URL: %s",
                     value,
                 )
                 raise _MediaFileUnavailableError(
-                    "Could not resolve media file from URL.",
+                    "无法从 URL 解析媒体文件。",
                 )
             local_path = Path(raw_path).resolve()
+            # 路径安全检查：只允许发送媒体目录下的文件
             allowed_root = (
                 (self._workspace_dir / "media").resolve()
                 if self._workspace_dir
@@ -797,26 +817,27 @@ class TelegramChannel(BaseChannel):
             )
             if not local_path.is_relative_to(allowed_root):
                 logger.error(
-                    "telegram: blocked media outside allowed directory: %s",
+                    "telegram: 拦截了超出允许目录的媒体文件: %s",
                     local_path,
                 )
                 raise _MediaFileUnavailableError(
-                    f"Media file outside allowed directory: {local_path.name}",
+                    f"媒体文件超出允许的目录: {local_path.name}",
                 )
             if not local_path.exists():
                 logger.warning(
-                    "telegram: media file not found at path: %s",
+                    "telegram: 路径下未找到媒体文件: %s",
                     local_path,
                 )
                 raise _MediaFileUnavailableError(
-                    f"Media file not found: {local_path.name}",
+                    f"未找到媒体文件: {local_path.name}",
                 )
+            # 文件大小检查
             file_size = local_path.stat().st_size
             if file_size > TELEGRAM_MAX_FILE_SIZE_BYTES:
                 file_size_mb = file_size / (1024 * 1024)
                 raise _FileTooLargeError(
-                    f"File too large to send via Telegram: {local_path.name} "
-                    f"({file_size_mb:.1f} MB, Telegram bot limit: 50 MB)",
+                    f"文件过大，无法通过 Telegram 发送: {local_path.name} "
+                    f"({file_size_mb:.1f} MB, Telegram 限制为 50 MB)",
                 )
             try:
                 with open(local_path, "rb") as media_file:
@@ -830,12 +851,13 @@ class TelegramChannel(BaseChannel):
                     )
             except OSError as exc:
                 logger.warning(
-                    "telegram: failed to open media file: %s: %s",
+                    "telegram: 无法打开媒体文件: %s: %s",
                     local_path,
                     exc,
                 )
                 raise
             return
+        # 发送 URL
         await self._send_media_payload(
             bot=bot,
             chat_id=chat_id,
@@ -855,7 +877,7 @@ class TelegramChannel(BaseChannel):
         payload: Any,
         message_thread_id: Optional[int],
     ) -> None:
-        """Send a prepared Telegram media payload."""
+        """发送准备好的 Telegram 媒体载荷。"""
         if not payload:
             return
         kwargs = {
@@ -867,7 +889,7 @@ class TelegramChannel(BaseChannel):
         await getattr(bot, method_name)(**kwargs)
 
     async def _polling_cycle(self, app) -> None:
-        """Run one polling lifecycle: init → poll → watchdog."""
+        """运行一次轮询生命周期：初始化 → 轮询 → 守护。"""
 
         def _on_poll_error(exc) -> None:
             app.create_task(
@@ -876,55 +898,58 @@ class TelegramChannel(BaseChannel):
 
         await app.initialize()
 
+        # 设置机器人命令菜单
         commands = [
             BotCommand(
                 command="start",
-                description="Start a new conversation",
+                description="开始新会话",
             ),
             BotCommand(
                 command="new",
-                description="Start a new conversation (clear memory)",
+                description="开启新会话（清空记忆）",
             ),
             BotCommand(
                 command="compact",
-                description="Compact conversation memory",
+                description="压缩会话记忆",
             ),
             BotCommand(
                 command="clear",
-                description="Clear conversation history",
+                description="清空会话历史",
             ),
             BotCommand(
                 command="history",
-                description="Show conversation history",
+                description="查看会话历史",
             ),
         ]
         try:
             await app.bot.set_my_commands(commands)
             logger.info(
-                "telegram: registered %d bot commands",
+                "telegram: 已注册 %d 条机器人命令",
                 len(commands),
             )
         except Exception:
             logger.warning(
-                "telegram: failed to register commands (non-fatal)",
+                "telegram: 注册命令失败（非致命）",
             )
 
+        # 开始轮询更新
         await app.updater.start_polling(
             bootstrap_retries=-1,
             allowed_updates=["message", "edited_message"],
             error_callback=_on_poll_error,
         )
         await app.start()
-        logger.info("telegram: polling started (receiving updates)")
+        logger.info("telegram: 轮询已启动（正在接收更新）")
 
+        # 监控轮询状态
         while getattr(app.updater, "running", False):
             await asyncio.sleep(_POLL_WATCHDOG_INTERVAL_S)
 
-        logger.warning("telegram: updater stopped unexpectedly")
+        logger.warning("telegram: 更新器意外停止")
 
     @staticmethod
     async def _teardown_application(app) -> None:
-        """Cleanly shut down a Telegram Application instance."""
+        """清理并关闭 Telegram Application 实例。"""
         try:
             updater = getattr(app, "updater", None)
             if updater and getattr(updater, "running", False):
@@ -936,11 +961,7 @@ class TelegramChannel(BaseChannel):
             logger.debug("telegram teardown: %s", exc)
 
     async def _run_polling(self) -> None:
-        """Run Telegram polling with automatic reconnection.
-
-        Do not use run_polling() — it calls run_until_complete() and
-        fails when the event loop is already running (FastAPI/uvicorn).
-        """
+        """带自动重连机制的 Telegram 轮询。"""
         if not self.enabled or not self._bot_token:
             return
 
@@ -951,17 +972,16 @@ class TelegramChannel(BaseChannel):
                 await self._polling_cycle(self._application)
                 delay = _RECONNECT_INITIAL_S
             except asyncio.CancelledError:
-                logger.debug("telegram: polling cancelled")
+                logger.debug("telegram: 轮询已取消")
                 raise
             except InvalidToken:
                 logger.error(
-                    "telegram: invalid bot token — not retrying",
+                    "telegram: 无效的 Bot Token —— 停止重试",
                 )
                 return
             except Exception:
                 logger.exception(
-                    "telegram: polling failed (check token, network, "
-                    "proxy; in China you may need TELEGRAM_HTTP_PROXY)",
+                    "telegram: 轮询失败（请检查 Token、网络、代理；国内环境通常需要代理）",
                 )
             finally:
                 if self._application:
@@ -971,27 +991,29 @@ class TelegramChannel(BaseChannel):
                     self._application = None
 
             logger.info(
-                "telegram: reconnecting in %.1fs",
+                "telegram: %.1f 秒后尝试重连",
                 delay,
             )
             await asyncio.sleep(delay)
             delay = min(delay * _RECONNECT_FACTOR, _RECONNECT_MAX_S)
 
     async def start(self) -> None:
+        """启动频道。"""
         if not self.enabled or not self._bot_token:
             logger.debug(
-                "telegram: start() skipped (enabled=%s, token=%s)",
+                "telegram: 跳过 start() (enabled=%s, token=%s)",
                 self.enabled,
-                "set" if self._bot_token else "empty",
+                "已设置" if self._bot_token else "为空",
             )
             return
         self._task = asyncio.create_task(
             self._run_polling(),
             name="telegram_polling",
         )
-        logger.info("telegram: channel started (polling task created)")
+        logger.info("telegram: 频道已启动（轮询任务已创建）")
 
     async def stop(self) -> None:
+        """停止频道。"""
         if not self.enabled:
             return
         if self._task:
@@ -1011,7 +1033,7 @@ class TelegramChannel(BaseChannel):
         sender_id: str,
         channel_meta: Optional[dict] = None,
     ) -> str:
-        """Session by chat_id (one session per chat)."""
+        """根据 chat_id 解析会话 ID。"""
         meta = channel_meta or {}
         chat_id = meta.get("chat_id")
         if chat_id:
@@ -1019,7 +1041,7 @@ class TelegramChannel(BaseChannel):
         return f"telegram:{sender_id}"
 
     def get_to_handle_from_request(self, request: Any) -> str:
-        """Send target is chat_id from meta or session_id suffix."""
+        """从请求中解析发送目标（chat_id）。"""
         meta = getattr(request, "channel_meta", None) or {}
         chat_id = meta.get("chat_id")
         if chat_id:
@@ -1030,7 +1052,7 @@ class TelegramChannel(BaseChannel):
         return getattr(request, "user_id", "") or ""
 
     def build_agent_request_from_native(self, native_payload: Any) -> Any:
-        """Build AgentRequest from Telegram native dict."""
+        """从 Telegram 原生载荷构建 AgentRequest。"""
         payload = native_payload if isinstance(native_payload, dict) else {}
         channel_id = payload.get("channel_id") or self.channel
         sender_id = payload.get("sender_id") or ""
@@ -1050,7 +1072,7 @@ class TelegramChannel(BaseChannel):
         return request
 
     def to_handle_from_target(self, *, user_id: str, session_id: str) -> str:
-        """Cron dispatch: use session_id suffix as chat_id."""
+        """定时任务分发：使用 session_id 的后缀作为 chat_id。"""
         if session_id.startswith("telegram:"):
             return session_id.split(":", 1)[-1]
         return user_id

@@ -2,7 +2,7 @@
 # pylint: disable=too-many-branches,too-many-statements,unused-argument
 # pylint: disable=too-many-public-methods,unnecessary-pass
 """
-Base Channel: bound to AgentRequest/AgentResponse, unified by process.
+基础频道模块：绑定到 AgentRequest/AgentResponse，通过统一流程处理不同平台的通信。
 """
 from __future__ import annotations
 
@@ -36,10 +36,10 @@ from .renderer import MessageRenderer, RenderStyle
 from .schema import ChannelType
 from ...config.utils import load_config
 
-# Optional callback to enqueue payload (set by manager)
+# 用于入队载荷的可选回调（由管理器设置）
 EnqueueCallback = Optional[Callable[[Any], None]]
 
-# Called when a user-originated reply was sent (channel, user_id, session_id)
+# 当发送了由用户发起的回复时调用 (channel, user_id, session_id)
 OnReplySent = Optional[Callable[[str, str, str], None]]
 
 logger = logging.getLogger(__name__)
@@ -51,11 +51,11 @@ if TYPE_CHECKING:
         Event,
     )
 
-# process: accepts AgentRequest, streams Event
-# (including message events with status completed)
+# 处理函数：接受 AgentRequest，生成 Event 流
+# (包括状态为 completed 的消息事件)
 ProcessHandler = Callable[[Any], AsyncIterator["Event"]]
 
-# Outgoing part = runtime content types (no Dict[str, Any])
+# 传出内容部分 = 运行时内容类型 (不包含 Dict[str, Any])
 OutgoingContentPart = Union[
     TextContent,
     ImageContent,
@@ -67,13 +67,11 @@ OutgoingContentPart = Union[
 
 
 class BaseChannel(ABC):
-    """Base for all channels. Queue lives in ChannelManager; channel defines
-    how to consume via consume_one().
-    """
+    """所有频道的基类。队列由 ChannelManager 管理；频道定义如何通过 consume_one() 消费数据。"""
 
     channel: ChannelType
 
-    # If True, manager creates a queue and consumer loop for this channel.
+    # 如果为 True，管理器会为该频道创建队列和消费者循环。
     uses_manager_queue: bool = True
 
     def __init__(
@@ -89,6 +87,21 @@ class BaseChannel(ABC):
         deny_message: str = "",
         require_mention: bool = False,
     ):
+        """
+        初始化基础频道。
+
+        参数:
+            process: 智能体处理函数。
+            on_reply_sent: 发送回复后的回调函数。
+            show_tool_details: 是否显示工具执行细节。
+            filter_tool_messages: 是否过滤掉工具消息。
+            filter_thinking: 是否过滤掉思考过程。
+            dm_policy: 私聊策略 ("open" 或 "restricted")。
+            group_policy: 群聊策略 ("open" 或 "restricted")。
+            allow_from: 允许使用的用户/群组 ID 列表。
+            deny_message: 拒绝访问时发送的消息。
+            require_mention: 群聊中是否需要被提及（@）才响应。
+        """
         self._process = process
         self._on_reply_sent = on_reply_sent
         self._show_tool_details = show_tool_details
@@ -101,6 +114,7 @@ class BaseChannel(ABC):
         self.require_mention = require_mention
         self._enqueue: EnqueueCallback = None
         cfg = load_config()
+        # 内部工具：不显示给用户的内置工具列表
         internal_tools = frozenset(
             name
             for name, tc in cfg.tools.builtin_tools.items()
@@ -114,24 +128,24 @@ class BaseChannel(ABC):
         )
         self._renderer = MessageRenderer(self._render_style)
         self._http: Optional[Any] = None
-        # Debounce: content from messages that had no text; merged when text
-        # arrives. Key = session_id.
+
+        # 没带文本的消息内容：如果没有文本，先缓存，等文本到了再合并。Key = session_id。
         self._pending_content_by_session: Dict[str, List[Any]] = {}
-        # Time debounce: merge native payloads within _debounce_seconds.
-        # Set > 0 in subclass (e.g. 0.3). Key = get_debounce_key(payload).
+
+        # 时间防抖：合并指定秒数内的原生载荷。
+        # 在子类中设置为 > 0 (例如 0.3)。Key = get_debounce_key(payload)。
         self._debounce_seconds: float = 0.0
         self._debounce_pending: Dict[str, List[Any]] = {}
         self._debounce_timers: Dict[str, asyncio.Task[None]] = {}
 
     def _is_native_payload(self, payload: Any) -> bool:
-        """True if payload is a native dict that can be time-debounced."""
+        """如果载荷是可以进行时间防抖的原生字典，则返回 True。"""
         return isinstance(payload, dict) and "content_parts" in payload
 
     def get_debounce_key(self, payload: Any) -> str:
         """
-        Key for time debounce (same key = same conversation).
-        Delegates to ``resolve_session_id`` so every channel gets
-        session-scoped isolation automatically.
+        获取时间防抖的 Key (相同的 Key = 同一段对话)。
+        委托给 ``resolve_session_id``，使每个频道自动获得会话范围的隔离。
         """
         if isinstance(payload, dict):
             sender_id = payload.get("sender_id") or ""
@@ -144,9 +158,8 @@ class BaseChannel(ABC):
 
     def merge_native_items(self, items: List[Any]) -> Any:
         """
-        Merge multiple native payloads into one. Override for
-        channel-specific merge (e.g. meta keys). Default: concat
-        content_parts, merge meta (reply_future, reply_loop, etc.).
+        将多个原生载荷合并为一个。可以在子类中重写以处理特定频道的合并（如 meta 键）。
+        默认逻辑：拼接 content_parts，合并 meta (reply_future, reply_loop 等)。
         """
         if not items:
             return None
@@ -175,10 +188,9 @@ class BaseChannel(ABC):
 
     def merge_requests(self, requests: List[Any]) -> Any:
         """
-        Merge multiple AgentRequest payloads (same session) into one.
-        Used when manager drains same-session queue: concatenate
-        input[0].content from all, keep first request's meta/session.
-        Returns one request; None if requests empty.
+        将多个 AgentRequest 载荷（同一会话）合并为一个。
+        用于管理器排空同会话队列时：连接所有内容的 input[0].content，保留第一个请求的元数据/会话。
+        返回一个请求；如果请求列表为空则返回 None。
         """
         if not requests:
             return None
@@ -212,15 +224,15 @@ class BaseChannel(ABC):
         existing_items: List[Any],
     ) -> None:
         """
-        Hook when appending to time-debounce buffer (existing_items
-        non-empty). Override e.g. to unblock previous reply_future.
+        向防抖缓冲区追加内容时的钩子（existing_items 不为空）。
+        例如用于解除前一个 reply_future 的阻塞。
         """
         del key
         del payload
         del existing_items
 
     def _content_has_text(self, contents: List[Any]) -> bool:
-        """True if contents has at least one TEXT or REFUSAL with non-empty."""
+        """如果内容中包含至少一个非空的 TEXT 或 REFUSAL，则返回 True。"""
         if not contents:
             return False
         for c in contents:
@@ -243,8 +255,8 @@ class BaseChannel(ABC):
         content_parts: List[Any],
     ) -> tuple[bool, List[Any]]:
         """
-        Debounce: if content has no text, buffer and return (False, []).
-        If has text, return (True, merged) with any buffered content prepended.
+        防抖：如果内容没有文本，则进行缓冲并返回 (False, [])。
+        如果有文本，则返回 (True, merged)，其中包含了之前缓冲的内容。
         """
         if not self._content_has_text(content_parts):
             self._pending_content_by_session.setdefault(
@@ -252,7 +264,7 @@ class BaseChannel(ABC):
                 [],
             ).extend(content_parts)
             logger.debug(
-                "channel debounce: no text, buffered session_id=%s",
+                "频道防抖：没有文本，已缓冲 session_id=%s",
                 session_id[:24] if session_id else "",
             )
             return (False, [])
@@ -265,7 +277,7 @@ class BaseChannel(ABC):
         sender_id: str,
         is_group: bool,
     ) -> tuple[bool, Optional[str]]:
-        """Check sender against allowlist policy."""
+        """检查发送者是否符合白名单策略。"""
         policy = self.group_policy if is_group else self.dm_policy
         if policy == "open":
             return True, None
@@ -276,12 +288,12 @@ class BaseChannel(ABC):
         if is_group:
             return (
                 False,
-                "Sorry, this bot is only available to authorized users.",
+                "抱歉，此机器人仅对授权用户开放。",
             )
         return False, (
-            "Sorry, you are not authorized to use this bot. "
-            "Please contact the administrator to add your ID "
-            f"to the allowlist. Your ID: {sender_id}"
+            "抱歉，您未获得使用此机器人的授权。 "
+            "请联系管理员将您的 ID 添加到白名单。 "
+            f"您的 ID: {sender_id}"
         )
 
     def _check_group_mention(
@@ -289,7 +301,7 @@ class BaseChannel(ABC):
         is_group: bool,
         meta: dict,
     ) -> bool:
-        """Return True if message should be processed under mention policy."""
+        """在提及（mention）策略下，返回该消息是否应该被处理。"""
         if not is_group or not self.require_mention:
             return True
         return bool(
@@ -297,7 +309,7 @@ class BaseChannel(ABC):
         )
 
     def set_enqueue(self, cb: EnqueueCallback) -> None:
-        """Set enqueue callback (called by ChannelManager)."""
+        """设置入队回调（由 ChannelManager 调用）。"""
         self._enqueue = cb
 
     @classmethod
@@ -306,6 +318,7 @@ class BaseChannel(ABC):
         process: ProcessHandler,
         on_reply_sent: OnReplySent = None,
     ) -> "BaseChannel":
+        """从环境变量创建频道。"""
         raise NotImplementedError
 
     @classmethod
@@ -318,6 +331,7 @@ class BaseChannel(ABC):
         filter_tool_messages: bool = False,
         filter_thinking: bool = False,
     ) -> "BaseChannel":
+        """从配置对象创建频道。"""
         raise NotImplementedError
 
     def resolve_session_id(
@@ -326,9 +340,8 @@ class BaseChannel(ABC):
         channel_meta: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
-        Map sender and optional channel meta to session_id.
-        Override in subclasses for channel-specific session keys
-        (e.g. short suffix of conversation_id for cron lookup).
+        将发送者和可选的频道元数据映射为 session_id。
+        子类中可以重写以实现特定频道的会话键（例如用于 Cron 查找的会话 ID 短后缀）。
         """
         return f"{self.channel}:{sender_id}"
 
@@ -341,9 +354,9 @@ class BaseChannel(ABC):
         channel_meta: Optional[Dict[str, Any]] = None,
     ) -> "AgentRequest":
         """
-        Build AgentRequest from runtime content parts (Message content list).
-        Use agentscope_runtime Message/Content types; no intermediate envelope.
-        Subclasses call this after parsing native payload to content_parts.
+        从运行时内容部分（消息内容列表）构建 AgentRequest。
+        直接使用 agentscope_runtime 的 Message/Content 类型。
+        子类在将原生载荷解析为 content_parts 后调用此方法。
         """
         from agentscope_runtime.engine.schemas.agent_schemas import (
             AgentRequest,
@@ -372,22 +385,19 @@ class BaseChannel(ABC):
         native_payload: Any,
     ) -> "AgentRequest":
         """
-        Convert channel-native message payload to AgentRequest.
-        Subclasses must implement: parse native -> content_parts (runtime
-        Content types), session_id, then build_agent_request_from_user_content.
-        Attach channel_meta to result for send path:
-        request.channel_meta = meta.
+        将频道原生的消息载荷转换为 AgentRequest。
+        子类必须实现：解析原生数据 -> content_parts，获取 session_id，然后调用 build_agent_request_from_user_content。
         """
         raise NotImplementedError(
-            f"{self.__class__.__name__} must implement "
+            f"{self.__class__.__name__} 必须实现 "
             "build_agent_request_from_native(native_payload)",
         )
 
     def _payload_to_request(self, payload: Any) -> "AgentRequest":
         """
-        Convert queue payload to AgentRequest. Default: if payload looks like
-        AgentRequest (has session_id, input), return it; else
-        build_agent_request_from_native(payload). Override if needed.
+        将队列载荷转换为 AgentRequest。
+        默认逻辑：如果载荷看起来像 AgentRequest，则直接返回；
+        否则调用 build_agent_request_from_native(payload)。
         """
         if payload is None:
             raise ValueError("payload is None")
@@ -397,8 +407,8 @@ class BaseChannel(ABC):
 
     def get_to_handle_from_request(self, request: "AgentRequest") -> str:
         """
-        Resolve send target (to_handle) from AgentRequest. Default: user_id.
-        Override for channels that send by session_id (e.g. Feishu).
+        从 AgentRequest 中解析发送目标 (to_handle)。默认使用 user_id。
+        对于通过 session_id 发送的频道（如飞书）需要重写此方法。
         """
         return getattr(request, "user_id", "") or ""
 
@@ -408,8 +418,8 @@ class BaseChannel(ABC):
         to_handle: str,
     ) -> tuple:
         """
-        Args for _on_reply_sent(channel, *args). Default: (to_handle,
-        session_id). Override e.g. to pass (user_id, session_id).
+        获取 _on_reply_sent(channel, *args) 的参数。
+        默认返回 (to_handle, session_id)。
         """
         session_id = (
             getattr(request, "session_id", "") or f"{self.channel}:{to_handle}"
@@ -418,19 +428,16 @@ class BaseChannel(ABC):
 
     async def refresh_webhook_or_token(self) -> None:
         """
-        Optional: refresh webhook URL or API token. Override for channels
-        that need periodic or on-401 refresh. Default no-op.
+        可选：刷新 webhook URL 或 API 令牌。
+        对于需要定期刷新或在 401 时刷新的频道，需要重写此方法。
         """
 
     async def consume_one(self, payload: Any) -> None:
         """
-        Process one payload from the manager-owned queue. If
-        _debounce_seconds > 0 and payload is native (dict with
-        content_parts), append to buffer and flush after delay;
-        otherwise call _consume_one_request(payload). Messages
-        with no text are buffered until text arrives (see
-        _apply_no_text_debounce). Override only when you need
-        a different flow (e.g. print).
+        处理来自管理器所属队列的一个载荷。
+        如果 _debounce_seconds > 0 且载荷是原生的，则追加到缓冲区并在延迟后刷新；
+        否则直接调用 _consume_one_request(payload)。
+        不带文本的消息会被缓冲，直到文本消息到达。
         """
         if self._debounce_seconds > 0 and self._is_native_payload(payload):
             key = self.get_debounce_key(payload)
@@ -462,21 +469,18 @@ class BaseChannel(ABC):
 
     async def _consume_one_request(self, payload: Any) -> None:
         """
-        Convert payload to request, apply no-text debounce, run _process,
-        send messages, handle errors and on_reply_sent. Used by
-        consume_one (direct or after time-debounce flush).
+        将载荷转换为请求，应用无文本防抖，运行 _process，
+        发送消息，处理错误以及 on_reply_sent 回调。
         """
         request = self._payload_to_request(payload)
-        # Build meta from payload so session_webhook is never lost when
-        # request has no channel_meta (e.g. AgentRequest schema has no field).
+        # 从载荷构建元数据，确保 session_webhook 不会因为 AgentRequest 缺少字段而丢失。
         if isinstance(payload, dict):
             meta_from_payload = dict(payload.get("meta") or {})
             if payload.get("session_webhook"):
                 meta_from_payload["session_webhook"] = payload[
                     "session_webhook"
                 ]
-            # Always attach so channel _before_consume_process can use it
-            # (e.g. Feishu save receive_id for cron send).
+            # 始终附加，以便频道处理过程可以使用它（例如飞书保存 receive_id 用于后续发送）。
             setattr(request, "channel_meta", meta_from_payload)
         session_id = getattr(request, "session_id", "") or ""
         if request.input:
@@ -499,14 +503,14 @@ class BaseChannel(ABC):
                     request.input[0].content = merged
         to_handle = self.get_to_handle_from_request(request)
         await self._before_consume_process(request)
-        # Prefer meta built from payload so session_webhook is present when
-        # request.channel_meta is missing (AgentRequest may not have the attr).
+
         if isinstance(payload, dict):
             send_meta = dict(payload.get("meta") or {})
             if payload.get("session_webhook"):
                 send_meta["session_webhook"] = payload["session_webhook"]
         else:
             send_meta = getattr(request, "channel_meta", None) or {}
+
         bot_prefix = getattr(self, "bot_prefix", None) or getattr(
             self,
             "_bot_prefix",
@@ -514,8 +518,9 @@ class BaseChannel(ABC):
         )
         if bot_prefix and "bot_prefix" not in send_meta:
             send_meta = {**send_meta, "bot_prefix": bot_prefix}
+
         logger.info(
-            "base _consume_one_request: send_meta has_session_webhook=%s",
+            "基础频道 _consume_one_request: send_meta 包含 session_webhook=%s",
             bool((send_meta or {}).get("session_webhook")),
         )
         await self._run_process_loop(request, to_handle, send_meta)
@@ -527,8 +532,7 @@ class BaseChannel(ABC):
         send_meta: Dict[str, Any],
     ) -> None:
         """
-        Run _process and send events. Override to use channel-specific
-        loop (e.g. DingTalk _process_one_request with webhook sends).
+        运行 _process 并发送事件。可以重写以使用特定频道的循环（如钉钉）。
         """
         last_response = None
         try:
@@ -550,23 +554,22 @@ class BaseChannel(ABC):
                 await self._on_consume_error(
                     request,
                     to_handle,
-                    f"Error: {err_msg}",
+                    f"错误: {err_msg}",
                 )
             if self._on_reply_sent:
                 args = self.get_on_reply_sent_args(request, to_handle)
                 self._on_reply_sent(self.channel, *args)
         except Exception:
-            logger.exception("channel consume_one failed")
+            logger.exception("频道 consume_one 失败")
             await self._on_consume_error(
                 request,
                 to_handle,
-                "An error occurred while processing your request.",
+                "处理您的请求时发生了错误。",
             )
 
     def _get_response_error_message(self, last_response: Any) -> Optional[str]:
         """
-        Extract error message from runtime response event.
-        Handles AgentResponse.error or Event wrapper (e.g. .data / .response).
+        从运行时响应事件中提取错误消息。
         """
         if not last_response:
             return None
@@ -586,8 +589,8 @@ class BaseChannel(ABC):
 
     async def _before_consume_process(self, request: "AgentRequest") -> None:
         """
-        Hook called once per consume_one before running _process. Override
-        to e.g. save receive_id for send path (Feishu).
+        在运行 _process 之前每个 consume_one 调用一次的钩子。
+        例如在飞书中保存 receive_id 以便后续发送。
         """
 
     async def on_event_message_completed(
@@ -598,8 +601,8 @@ class BaseChannel(ABC):
         send_meta: Dict[str, Any],
     ) -> None:
         """
-        Hook: one message event completed. Default: send_message_content.
-        Override for batch/debounce (e.g. DingTalk merge then send).
+        钩子：一个消息事件已完成。默认行为：发送该消息内容。
+        可以重写以支持批量/防抖处理（例如钉钉）。
         """
         await self.send_message_content(to_handle, event, send_meta)
 
@@ -608,7 +611,7 @@ class BaseChannel(ABC):
         request: "AgentRequest",
         event: Any,
     ) -> None:
-        """Hook: response event received. Default: no-op."""
+        """钩子：收到响应事件。默认无操作。"""
 
     async def _on_consume_error(
         self,
@@ -617,9 +620,7 @@ class BaseChannel(ABC):
         err_text: str,
     ) -> None:
         """
-        Called when consume_one hits an error or response.error. Default:
-        send err_text via send_content_parts. Override to send via channel
-        API (e.g. imessage _send_sync).
+        当发生错误时调用。默认通过 send_content_parts 发送错误文本。
         """
         await self.send_content_parts(
             to_handle,
@@ -634,10 +635,9 @@ class BaseChannel(ABC):
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Convert AgentResponse to this channel's reply and send.
-        Default: take last message text from output and call
-        send(to_handle, text, meta).
-        Subclasses may override to support image, video attachments.
+        将 AgentResponse 转换为该频道的回复并发送。
+        默认行为：从输出中获取最后一条消息文本并调用 send()。
+        子类可以重写以支持图片、视频附件。
         """
         text = self._response_to_text(response)
         await self.send(to_handle, text or "", meta)
@@ -647,9 +647,8 @@ class BaseChannel(ABC):
         message: Any,
     ) -> List[OutgoingContentPart]:
         """
-        Convert a Message (object=='message') into sendable parts.
-        Delegates to self._renderer; override _renderer or _render_style
-        for channel-specific formatting.
+        将 Message 对象转换为可发送的内容部分列表。
+        委托给渲染器渲染；可以重写 _renderer 或 _render_style 实现特定格式。
         """
         return self._renderer.message_to_parts(message)
 
@@ -660,22 +659,19 @@ class BaseChannel(ABC):
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Send all content of a Message
-        (text, image, video, audio, file, refusal).
-        Subclasses may override send_content_parts for channel-specific
-        multi-part sending.
+        发送消息的所有内容（文本、图片、视频、音频、文件、拒绝）。
+        子类可以重写 send_content_parts 以支持频道特定的分部分发送逻辑。
         """
         parts = self._message_to_content_parts(message)
         if not parts:
             logger.debug(
-                f"channel send_message_content: no parts for to_handle="
-                f"{to_handle}, skip send",
+                f"频道发送消息内容：没有可发送部分 to_handle={to_handle}，跳过发送",
             )
             return
         logger.debug(
-            f"channel send_message_content: to_handle={to_handle} "
-            f"parts_count={len(parts)} "
-            f"part_types={[getattr(p, 'type', None) for p in parts]}",
+            f"频道发送消息内容：to_handle={to_handle} "
+            f"部分数量={len(parts)} "
+            f"类型列表={[getattr(p, 'type', None) for p in parts]}",
         )
         await self.send_content_parts(to_handle, parts, meta)
 
@@ -686,10 +682,8 @@ class BaseChannel(ABC):
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Send a list of content parts.
-        Default: merge text/refusal into one text, append media URLs as
-        fallback, send one message; optionally call send_media for each
-        media part if overridden.
+        发送一系列内容部分。
+        默认逻辑：将文本合并发送，媒体 URL 作为回退文字追加，并逐一调用 send_media。
         """
         text_parts: List[str] = []
         media_parts: List[OutgoingContentPart] = []
@@ -713,19 +707,19 @@ class BaseChannel(ABC):
         for m in media_parts:
             t = getattr(m, "type", None)
             if t == ContentType.IMAGE and getattr(m, "image_url", None):
-                body += f"\n[Image: {m.image_url}]"
+                body += f"\n[图片: {m.image_url}]"
             elif t == ContentType.VIDEO and getattr(m, "video_url", None):
-                body += f"\n[Video: {m.video_url}]"
+                body += f"\n[视频: {m.video_url}]"
             elif t == ContentType.FILE and (
                 getattr(m, "file_url", None) or getattr(m, "file_id", None)
             ):
-                body += f"\n[File: {m.file_url or m.file_id}]"
+                body += f"\n[文件: {m.file_url or m.file_id}]"
             elif t == ContentType.AUDIO and getattr(m, "data", None):
-                body += "\n[Audio]"
+                body += "\n[音频]"
         if body.strip():
             logger.debug(
-                f"channel send_content_parts: to_handle={to_handle} "
-                f"body_len={len(body)} preview="
+                f"频道发送内容部分：to_handle={to_handle} "
+                f"正文长度={len(body)} 预览="
                 f"{body[:120] + '...' if len(body) > 120 else body}",
             )
             await self.send(to_handle, body.strip(), meta)
@@ -739,14 +733,14 @@ class BaseChannel(ABC):
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
-        Send a single media part (image, video, audio, file).
-        Default: no-op (already appended to text in send_content_parts).
-        Subclasses override to send real attachments.
+        发送单个媒体部分（图片、视频、音频、文件）。
+        默认无操作（已在 send_content_parts 中作为文本追加）。
+        子类应重写此方法以支持真实的附件发送。
         """
         pass
 
     def _response_to_text(self, response: "AgentResponse") -> str:
-        """Extract reply text from AgentResponse (last message in output)."""
+        """从 AgentResponse 中提取回复文本（输出中的最后一条消息）。"""
         if not response.output:
             return ""
         last_msg = response.output[-1]
@@ -769,15 +763,7 @@ class BaseChannel(ABC):
         return "".join(parts)
 
     def clone(self, config) -> "BaseChannel":
-        """Clone a new channel instance with updated config, cloning
-        process and on_reply_sent from self.
-
-        Subclasses must implement from_config(process, config, on_reply_sent).
-
-        show_tool_details is global config (not in channel config), so we
-        preserve from self. filter_tool_messages and filter_thinking are
-        per-channel config, so we read from new config.
-        """
+        """使用更新的配置克隆一个新的频道实例。"""
         return self.__class__.from_config(
             process=self._process,
             config=config,
@@ -796,9 +782,11 @@ class BaseChannel(ABC):
         )
 
     async def start(self) -> None:
+        """启动频道。"""
         raise NotImplementedError
 
     async def stop(self) -> None:
+        """停止频道。"""
         raise NotImplementedError
 
     async def send(
@@ -807,18 +795,11 @@ class BaseChannel(ABC):
         text: str,
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Subclass implements: send one text
-        (and optional attachments) to to_handle.
-        """
+        """子类实现：向 to_handle 发送文本（及可选附件）。"""
         raise NotImplementedError
 
     def to_handle_from_target(self, *, user_id: str, session_id: str) -> str:
-        """Map cron dispatch target to channel-specific to_handle.
-
-        Default: use user_id. For many channels, this is enough.
-        Discord proactive send relies on meta['channel_id'] or
-         meta['user_id'] anyway.
-        """
+        """将定时任务调度目标映射为特定频道的 to_handle。"""
         return user_id
 
     async def send_event(
@@ -829,13 +810,7 @@ class BaseChannel(ABC):
         event: "Event",
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Send a runner Event to this channel (non-stream).
-
-        We only send when event is a completed message, then reuse
-        send_message_content().
-        """
-        # Delay import to avoid hard dependency at module import time
-
+        """向此频道发送 Runner Event (非流式)。"""
         obj = getattr(event, "object", None)
         status = getattr(event, "status", None)
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Chat repository for storing chat/session specs."""
+"""聊天仓库模块，用于存储聊天/会话规范（Chat/Session Specs）。"""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -10,33 +10,33 @@ from ...channels.schema import DEFAULT_CHANNEL
 
 
 class BaseChatRepository(ABC):
-    """Abstract repository for chat specs persistence."""
+    """聊天规范持久化的抽象基类仓库。"""
 
     @abstractmethod
     async def load(self) -> ChatsFile:
-        """Load all chat specs from storage."""
+        """从存储中加载所有聊天规范。"""
         raise NotImplementedError
 
     @abstractmethod
     async def save(self, chats_file: ChatsFile) -> None:
-        """Persist all chat specs to storage (should be atomic if possible)."""
+        """将所有聊天规范持久化到存储中（如果可能，应确保原子性）。"""
         raise NotImplementedError
 
-    # ---- Convenience operations ----
+    # ---- 便捷操作方法 ----
 
     async def list_chats(self) -> list[ChatSpec]:
-        """List all chat specifications."""
+        """列出所有聊天规范。"""
         cf = await self.load()
         return cf.chats
 
     async def get_chat(self, chat_id: str) -> Optional[ChatSpec]:
-        """Get chat spec by chat_id (UUID).
+        """根据 chat_id (UUID) 获取聊天规范。
 
-        Args:
-            chat_id: Chat UUID
+        参数:
+            chat_id: 聊天的 UUID
 
-        Returns:
-            ChatSpec or None if not found
+        返回:
+            ChatSpec 实例，如果未找到则返回 None
         """
         cf = await self.load()
         for chat in cf.chats:
@@ -50,15 +50,15 @@ class BaseChatRepository(ABC):
         user_id: str,
         channel: str = DEFAULT_CHANNEL,
     ) -> Optional[ChatSpec]:
-        """Get chat spec by session_id and user_id.
+        """根据 session_id、user_id 和 channel 获取聊天规范。
 
-        Args:
-            session_id: Session identifier (e.g., "discord:alice")
-            user_id: User identifier
-            channel: Channel identifier
+        参数:
+            session_id: 会话标识符（例如 "discord:alice"）
+            user_id: 用户标识符
+            channel: 频道标识符
 
-        Returns:
-            ChatSpec or None if not found
+        返回:
+            ChatSpec 实例，如果未找到则返回 None
         """
         import logging
 
@@ -67,7 +67,7 @@ class BaseChatRepository(ABC):
         cf = await self.load()
 
         logger.debug(
-            f"get_chat_by_id: Searching in {len(cf.chats)} chats for "
+            f"get_chat_by_id: 正在从 {len(cf.chats)} 个聊天中查找 "
             f"session_id={session_id}, user_id={user_id}, "
             f"channel={channel}",
         )
@@ -78,17 +78,17 @@ class BaseChatRepository(ABC):
                 and chat.user_id == user_id
                 and chat.channel == channel
             ):
-                logger.debug(f"get_chat_by_id: Found match: {chat.id}")
+                logger.debug(f"get_chat_by_id: 找到匹配项: {chat.id}")
                 return chat
 
-        logger.debug("get_chat_by_id: No match found")
+        logger.debug("get_chat_by_id: 未找到匹配项")
         return None
 
     async def upsert_chat(self, spec: ChatSpec) -> None:
-        """Insert or update a chat spec.
+        """插入或更新聊天规范。
 
-        Args:
-            spec: Chat specification to upsert
+        参数:
+            spec: 要更新或插入的聊天规范实例
         """
         cf = await self.load()
         for i, c in enumerate(cf.chats):
@@ -100,13 +100,13 @@ class BaseChatRepository(ABC):
         await self.save(cf)
 
     async def delete_chats(self, chat_ids: list[str]) -> bool:
-        """Delete a chat spec by chat_id (UUID).
+        """根据 chat_id (UUID) 列表删除聊天规范。
 
-        Args:
-            chat_ids: List of chat IDs
+        参数:
+            chat_ids: 聊天 ID 列表
 
-        Returns:
-            True if deleted, False if not found
+        返回:
+            如果成功删除了任何项则返回 True，如果未找到匹配项则返回 False
         """
         if not chat_ids:
             return False
@@ -124,14 +124,14 @@ class BaseChatRepository(ABC):
         user_id: Optional[str] = None,
         channel: Optional[str] = None,
     ) -> list[ChatSpec]:
-        """Filter chats by user_id and/or channel.
+        """根据 user_id 和/或 channel 过滤聊天规范。
 
-        Args:
-            user_id: Optional user ID filter
-            channel: Optional channel filter
+        参数:
+            user_id: 可选的用户 ID 过滤器
+            channel: 可选的频道过滤器
 
-        Returns:
-            Filtered list of chat specs
+        返回:
+            过滤后的聊天规范列表
         """
         cf = await self.load()
         results = cf.chats

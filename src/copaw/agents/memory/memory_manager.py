@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-branches
-"""Memory Manager for CoPaw agents.
+"""CoPaw 智能体的记忆管理器。
 
-Extends ReMeLight to provide memory management capabilities including:
-- Message compaction with configurable ratio
-- Memory summarization with tool support
-- Vector and full-text search integration
-- Embedding configuration from environment variables
+扩展了 ReMeLight，提供记忆管理功能，包括：
+- 具有可配置比例的消息压缩
+- 带有工具支持的记忆总结
+- 向量搜索和全文本搜索集成
+- 从环境变量配置嵌入（Embedding）
 """
 import logging
 import os
@@ -22,7 +22,7 @@ from copaw.agents.utils import _get_token_counter
 
 logger = logging.getLogger(__name__)
 
-# Try to import reme, log warning if it fails
+# 尝试导入 reme，如果失败则记录警告
 try:
     from reme.reme_light import ReMeLight
 
@@ -30,23 +30,23 @@ try:
 
 except ImportError as e:
     _REME_AVAILABLE = False
-    logger.warning(f"reme package not installed. {e}")
+    logger.warning(f"reme 包未安装。{e}")
 
     class ReMeLight:  # type: ignore
-        """Placeholder when reme is not available."""
+        """当 reme 不可用时的占位类。"""
 
         async def start(self) -> None:
-            """No-op start when reme is unavailable."""
+            """当 reme 不可用时的空操作。"""
 
 
 class MemoryManager(ReMeLight):
-    """Memory manager that extends ReMeLight for CoPaw agents.
+    """为 CoPaw 智能体扩展 ReMeLight 的记忆管理器。
 
-    This class provides memory management capabilities including:
-    - Memory compaction for long conversations via compact_memory()
-    - Memory summarization with file operation tools via summary_memory()
-    - In-memory memory retrieval via get_in_memory_memory()
-    - Configurable vector search and full-text search backends
+    该类提供以下记忆管理能力：
+    - 通过 compact_memory() 对长对话进行记忆压缩
+    - 通过 summary_memory() 使用文件操作工具进行记忆总结
+    - 通过 get_in_memory_memory() 获取内存中的记忆
+    - 可配置的向量搜索和全文本搜索后端
     """
 
     def __init__(
@@ -57,38 +57,31 @@ class MemoryManager(ReMeLight):
         memory_reserve_ratio: float = 0.1,
         language: str = "zh",
     ):
-        """Initialize MemoryManager with ReMeLight configuration.
+        """使用 ReMeLight 配置初始化 MemoryManager。
 
-        Args:
-            working_dir: Working directory path for memory storage
-            max_input_length: Maximum input length in tokens for context
-                window (default: 128K = 131072)
-            memory_compact_ratio: Ratio for memory compaction
-                (default: 0.7)
-            memory_reserve_ratio: Ratio for memory reserve
-                (default: 0.1)
-            language: Language for memory operations (default: "zh")
+        参数:
+            working_dir: 记忆存储的工作目录路径
+            max_input_length: 上下文窗口的最大输入 token 长度（默认：128K = 131072）
+            memory_compact_ratio: 记忆压缩比例（默认：0.7）
+            memory_reserve_ratio: 记忆预留比例（默认：0.1）
+            language: 记忆操作使用的语言（默认："zh"）
 
-        Environment Variables:
-            EMBEDDING_API_KEY: API key for embedding service
-            EMBEDDING_BASE_URL: Base URL for embedding API
-                (default: dashscope)
-            EMBEDDING_MODEL_NAME: Name of the embedding model
-            EMBEDDING_DIMENSIONS: Embedding vector dimensions
-                (default: 1024)
-            EMBEDDING_CACHE_ENABLED: Enable embedding cache (default: true)
-            EMBEDDING_MAX_CACHE_SIZE: Max cache size (default: 2000)
-            EMBEDDING_MAX_INPUT_LENGTH: Max input length (default: 8192)
-            EMBEDDING_MAX_BATCH_SIZE: Max batch size (default: 10)
-            FTS_ENABLED: Enable full-text search (default: true)
-            MEMORY_STORE_BACKEND: Memory backend - auto/local/chroma
-                (default: auto)
+        环境变量:
+            EMBEDDING_API_KEY: 嵌入服务的 API 密钥
+            EMBEDDING_BASE_URL: 嵌入 API 的基础 URL（默认：dashscope）
+            EMBEDDING_MODEL_NAME: 嵌入模型的名称
+            EMBEDDING_DIMENSIONS: 嵌入向量的维度（默认：1024）
+            EMBEDDING_CACHE_ENABLED: 是否启用嵌入缓存（默认：true）
+            EMBEDDING_MAX_CACHE_SIZE: 最大缓存大小（默认：2000）
+            EMBEDDING_MAX_INPUT_LENGTH: 最大输入长度（默认：8192）
+            EMBEDDING_MAX_BATCH_SIZE: 最大批处理大小（默认：10）
+            FTS_ENABLED: 是否启用全文本搜索（默认：true）
+            MEMORY_STORE_BACKEND: 记忆存储后端 - auto/local/chroma（默认：auto）
 
-        Note:
-            Vector search is enabled only when both EMBEDDING_API_KEY and
-            EMBEDDING_MODEL_NAME are configured.
+        注意:
+            仅当同时配置了 EMBEDDING_API_KEY 和 EMBEDDING_MODEL_NAME 时，才会启用向量搜索。
         """
-        # Store configuration parameters
+        # 存储配置参数
         self._max_input_length = max_input_length
         self._memory_compact_ratio = memory_compact_ratio
         self._memory_reserve_ratio = memory_reserve_ratio
@@ -96,7 +89,7 @@ class MemoryManager(ReMeLight):
 
         if not _REME_AVAILABLE:
             logger.warning(
-                "reme package not available, memory features will be limited",
+                "reme 包不可用，记忆功能将受到限制",
             )
             return
 
@@ -123,25 +116,23 @@ class MemoryManager(ReMeLight):
             10,
         )
 
-        # Determine if vector search should be enabled based on configuration
-        # Vector search requires either an API key or a local model name
+        # 根据配置确定是否应启用向量搜索
+        # 向量搜索需要 API 密钥或本地模型名称
         vector_enabled = bool(embedding_api_key) and bool(embedding_model_name)
         if vector_enabled:
-            logger.info("Vector search enabled.")
+            logger.info("向量搜索已启用。")
         else:
             logger.warning(
-                "Vector search disabled. Memory search functionality "
-                "will be restricted. "
-                "To enable, configure: EMBEDDING_API_KEY, "
-                "EMBEDDING_BASE_URL, EMBEDDING_MODEL_NAME.",
+                "向量搜索已禁用。记忆搜索功能将受到限制。"
+                "如需启用，请配置：EMBEDDING_API_KEY, "
+                "EMBEDDING_BASE_URL, EMBEDDING_MODEL_NAME。",
             )
 
-        # Check if full-text search (FTS) is enabled via environment variable
+        # 检查是否通过环境变量启用了全文本搜索 (FTS)
         fts_enabled = os.environ.get("FTS_ENABLED", "true").lower() == "true"
 
-        # Determine the memory store backend to use
-        # "auto" selects based on platform
-        # (local for Windows, chroma otherwise)
+        # 确定要使用的记忆存储后端
+        # "auto" 会根据平台自动选择（Windows 使用 local，否则使用 chroma）
         memory_store_backend = os.environ.get("MEMORY_STORE_BACKEND", "auto")
         if memory_store_backend == "auto":
             memory_backend = (
@@ -150,7 +141,7 @@ class MemoryManager(ReMeLight):
         else:
             memory_backend = memory_store_backend
 
-        # Initialize parent ReMeCopaw class
+        # 初始化父类 ReMeLight 类
         super().__init__(
             embedding_api_key=embedding_api_key,
             embedding_base_url=embedding_base_url,
@@ -184,38 +175,33 @@ class MemoryManager(ReMeLight):
     @staticmethod
     def _safe_str(key: str, default: str) -> str:
         """
-        Safely retrieve a string value from an environment variable.
+        从环境变量中安全地检索字符串值。
 
-        Args:
-            key (str): The name of the environment variable to retrieve
-            default (str): The default value to return if the variable
-            is not set
+        参数:
+            key (str): 要检索的环境变量名称
+            default (str): 如果变量未设置，则返回的默认值
 
-        Returns:
-            str: The value of the environment variable, or the default
-            if not set
+        返回:
+            str: 环境变量的值，如果未设置则返回默认值
         """
         return os.environ.get(key, default)
 
     @staticmethod
     def _safe_int(key: str, default: int) -> int:
         """
-        Safely retrieve an integer value from an environment variable.
+        从环境变量中安全地检索整数值。
 
-        This method handles cases where the environment variable is not set
-        or contains a non-integer value by returning the specified default.
+        如果环境变量未设置或包含非整数值，则返回指定的默认值。
 
-        Args:
-            key (str): The name of the environment variable to retrieve
-            default (int): The default value to return on failure or if not set
+        参数:
+            key (str): 要检索的环境变量名称
+            default (int): 失败或未设置时返回的默认值
 
-        Returns:
-            int: The integer value of the environment variable,
-                or the default
+        返回:
+            int: 环境变量的整数值，或默认值
 
-        Note:
-            Logs a warning if the value exists but cannot be parsed
-            as an integer
+        注意:
+            如果值存在但无法解析为整数，将记录一条警告信息
         """
         value = os.environ.get(key)
         if value is None:
@@ -225,16 +211,17 @@ class MemoryManager(ReMeLight):
             return int(value)
         except ValueError:
             logger.warning(
-                "Invalid int value '%s' for key '%s', using default %s",
-                value,
+                "键 '%s' 的整数值 '%s' 无效，使用默认值 %s",
                 key,
+                value,
                 default,
             )
             return default
 
     def prepare_model_formatter(self):
+        """准备模型和格式化器。"""
         if self.chat_model is None or self.formatter is None:
-            logger.warning("Model and formatter not initialized.")
+            logger.warning("模型和格式化器未初始化。")
             chat_model, formatter = create_model_and_formatter()
             if self.chat_model is None:
                 self.chat_model = chat_model
@@ -247,15 +234,15 @@ class MemoryManager(ReMeLight):
         previous_summary: str = "",
         **_kwargs,
     ) -> str:
-        """Compact a list of messages into a condensed summary.
+        """将消息列表压缩为简短的摘要。
 
-        Args:
-            messages: List of Msg objects to compact
-            previous_summary: Optional previous summary to incorporate
-            **_kwargs: Additional keyword arguments (ignored)
+        参数:
+            messages: 要压缩的消息 (Msg 对象) 列表
+            previous_summary: 可选的先前摘要，用于合并
+            **_kwargs: 其他关键字参数（忽略）
 
-        Returns:
-            str: Condensed summary of the messages
+        返回:
+            str: 消息的浓缩摘要
         """
         self.prepare_model_formatter()
 
@@ -271,17 +258,16 @@ class MemoryManager(ReMeLight):
         )
 
     async def summary_memory(self, messages: list[Msg], **_kwargs) -> str:
-        """Generate a comprehensive summary of the given messages.
+        """生成给定消息的全面摘要。
 
-        Uses file operation tools (read_file, write_file, edit_file) to support
-        the summarization process.
+        使用文件操作工具 (read_file, write_file, edit_file) 来支持总结过程。
 
-        Args:
-            messages: List of Msg objects to summarize
-            **_kwargs: Additional keyword arguments (ignored)
+        参数:
+            messages: 要总结的消息 (Msg 对象) 列表
+            **_kwargs: 其他关键字参数（忽略）
 
-        Returns:
-            str: Comprehensive summary of the messages
+        返回:
+            str: 消息的全面摘要
         """
         return await super().summary_memory(
             messages=messages,
@@ -295,12 +281,12 @@ class MemoryManager(ReMeLight):
         )
 
     def get_in_memory_memory(self, **_kwargs):
-        """Retrieve in-memory memory content.
+        """检索内存中的记忆内容。
 
-        Args:
-            **kwargs: Additional keyword arguments (passed to parent)
+        参数:
+            **kwargs: 其他关键字参数（传递给父类）
 
-        Returns:
-            The in-memory memory content with token counting support
+        返回:
+            支持 token 计数功能的内存中记忆内容
         """
         return super().get_in_memory_memory(token_counter=self.token_counter)

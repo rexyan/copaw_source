@@ -1,41 +1,40 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
-# ChannelManager is the framework owner of BaseChannel and must call
-# _is_native_payload and _consume_one_request as part of the contract.
+# ChannelManager 是 BaseChannel 的框架所有者，必须作为协议的一部分调用
+# _is_native_payload 和 _consume_one_request。
 
 from __future__ import annotations
 
 import asyncio
 import logging
 from pathlib import Path
-
 from typing import (
+    TYPE_CHECKING,
+    Any,
     Callable,
+    Dict,
     List,
     Optional,
-    Any,
-    Dict,
     Set,
     Tuple,
-    TYPE_CHECKING,
 )
 
+from ...config import get_available_channels
 from .base import BaseChannel, ContentType, ProcessHandler, TextContent
 from .registry import get_channel_registry
-from ...config import get_available_channels
 
 if TYPE_CHECKING:
     from ....config.config import Config
 
 logger = logging.getLogger(__name__)
 
-# Callback when user reply was sent: (channel, user_id, session_id)
+# 用户回复发送后的回调函数类型定义：(channel, user_id, session_id)
 OnLastDispatch = Optional[Callable[[str, str, str], None]]
 
-# Default max size per channel queue
+# 每个频道队列的默认最大容量
 _CHANNEL_QUEUE_MAXSIZE = 1000
 
-# Workers per channel: drain same-session from queue and process in parallel
+# 每个频道的消费者工作协程数量：从队列中排空相同会话的消息并并行处理
 _CONSUMER_WORKERS_PER_CHANNEL = 4
 
 
@@ -45,7 +44,7 @@ def _drain_same_key(
     key: str,
     first_payload: Any,
 ) -> List[Any]:
-    """Drain queue of payloads with same debounce key; return batch."""
+    """从队列中排空具有相同防抖键（debounce key）的载荷；返回批处理列表。"""
     batch = [first_payload]
     put_back: List[Any] = []
     while True:
@@ -53,17 +52,20 @@ def _drain_same_key(
             p = q.get_nowait()
         except asyncio.QueueEmpty:
             break
+        # 如果新取出的消息与当前处理的消息属于同一会话，则加入批处理
         if ch.get_debounce_key(p) == key:
             batch.append(p)
         else:
+            # 否则放回待处理列表，稍后重新入队
             put_back.append(p)
+    # 将不属于当前批次的消息按原样放回队列前端（模拟 peek）
     for p in put_back:
         q.put_nowait(p)
     return batch
 
 
 async def _process_batch(ch: BaseChannel, batch: List[Any]) -> None:
-    """Merge if needed and process one payload (native or request)."""
+    """根据需要合并并处理一批载荷（原生载荷或请求对象）。"""
     if ch.channel == "dingtalk" and batch and ch._is_native_payload(batch[0]):
         first = batch[0] if isinstance(batch[0], dict) else {}
         logger.info(
@@ -71,6 +73,8 @@ async def _process_batch(ch: BaseChannel, batch: List[Any]) -> None:
             len(batch),
             bool(first.get("session_webhook")),
         )
+
+    # 如果有多个消息且是原生载荷，进行合并处理（例如合并连续的文字或图片）
     if len(batch) > 1 and ch._is_native_payload(batch[0]):
         merged = ch.merge_native_items(batch)
         if ch.channel == "dingtalk" and isinstance(merged, dict):
@@ -80,14 +84,18 @@ async def _process_batch(ch: BaseChannel, batch: List[Any]) -> None:
             )
         await ch._consume_one_request(merged)
     elif len(batch) > 1:
+        # 如果是多个请求对象，合并请求
         merged = ch.merge_requests(batch)
         if merged is not None:
             await ch._consume_one_request(merged)
         else:
+            # 无法合并时处理第一条
             await ch.consume_one(batch[0])
     elif ch._is_native_payload(batch[0]):
+        # 单个原生载荷
         await ch._consume_one_request(batch[0])
     else:
+        # 单个普通载荷
         await ch.consume_one(batch[0])
 
 
@@ -96,7 +104,7 @@ def _put_pending_merged(
     q: asyncio.Queue,
     pending: List[Any],
 ) -> None:
-    """Merge pending items if multiple and put one or more on queue."""
+    """如果存在多个待处理项，则合并它们并放入队列。"""
     if not pending:
         return
     merged = None
@@ -104,6 +112,7 @@ def _put_pending_merged(
         merged = ch.merge_native_items(pending)
     elif len(pending) > 1:
         merged = ch.merge_requests(pending)
+
     if merged is not None:
         q.put_nowait(merged)
     else:
@@ -112,24 +121,30 @@ def _put_pending_merged(
 
 
 class ChannelManager:
-    """Owns queues and consumer loops; channels define how to consume via
-    consume_one(). Enqueue via enqueue(channel_id, payload) (thread-safe).
+    """管理频道队列和消费者循环；频道通过 consume_one() 定义如何消费数据。
+
+    通过 enqueue(channel_id, payload) 进行入队（线程安全）。
     """
 
     def __init__(self, channels: List[BaseChannel]):
+        """初始化频道管理器。
+
+        参数:
+            channels: 初始频道列表
+        """
         self.channels = channels
         self._lock = asyncio.Lock()
         self._queues: Dict[str, asyncio.Queue] = {}
         self._consumer_tasks: List[asyncio.Task[None]] = []
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-        # Session in progress: (channel_id, debounce_key) -> True while worker
-        # is processing. New payloads for that key go to _pending, merged
-        # when worker finishes.
+
+        # 正在处理中的会话：(channel_id, debounce_key) -> 在工作协程处理时为 True。
+        # 期间到达的新载荷会进入 _pending，在工作协程完成后合并。
         self._in_progress: Set[Tuple[str, str]] = set()
         self._pending: Dict[Tuple[str, str], List[Any]] = {}
-        # Per-key lock: same session is claimed by one worker for drain so
-        # [image1, text] are not split across workers (avoids no-text
-        # debounce reordering and duplicate content in AgentRequest).
+
+        # 按键锁：确保同一会话的消息被同一个工作协程按顺序处理，
+        # 避免 [图片1, 文字] 被分配给不同协程导致顺序错乱或 AgentRequest 内容重复。
         self._key_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
 
     @classmethod
@@ -138,12 +153,11 @@ class ChannelManager:
         process: ProcessHandler,
         on_last_dispatch: OnLastDispatch = None,
     ) -> "ChannelManager":
-        """
-        Create channels from env and inject unified process
-        (AgentRequest -> Event stream).
-        process is typically runner.stream_query, handled by AgentApp's
-        process endpoint.
-        on_last_dispatch: called when a user send+reply was sent.
+        """从环境变量创建频道并注入统一的处理函数。
+
+        参数:
+            process: 处理 AgentRequest 生成 Event 流的函数（通常为 runner.stream_query）
+            on_last_dispatch: 用户发送+回复完成后调用的回调
         """
         available = get_available_channels()
         registry = get_channel_registry()
@@ -162,13 +176,13 @@ class ChannelManager:
         on_last_dispatch: OnLastDispatch = None,
         workspace_dir: Path | None = None,
     ) -> "ChannelManager":
-        """Create channels from config (config.json or agent.json).
+        """从配置（config.json 或 agent.json）创建频道。
 
-        Args:
-            process: Process handler for agent communication
-            config: Configuration object with channels
-            on_last_dispatch: Callback for dispatch events
-            workspace_dir: Agent workspace directory for channel state files
+        参数:
+            process: 智能体通信处理函数
+            config: 包含频道配置的对象
+            on_last_dispatch: 分发事件的回调
+            workspace_dir: 智能体工作目录，用于存储频道状态文件
         """
         available = get_available_channels()
         ch = config.channels
@@ -184,13 +198,11 @@ class ChannelManager:
                 from types import SimpleNamespace
 
                 raw = extra[key]
-                ch_cfg = (
-                    SimpleNamespace(**raw) if isinstance(raw, dict) else raw
-                )
+                ch_cfg = SimpleNamespace(**raw) if isinstance(raw, dict) else raw
             if ch_cfg is None:
                 continue
 
-            # Check if channel is enabled
+            # 检查频道是否已启用
             enabled = getattr(ch_cfg, "enabled", False)
             if not enabled:
                 continue
@@ -206,7 +218,7 @@ class ChannelManager:
                 False,
             )
 
-            # Pass workspace_dir to channel if supported
+            # 构建频道初始化参数
             from_config_kwargs = {
                 "process": process,
                 "config": ch_cfg,
@@ -216,7 +228,7 @@ class ChannelManager:
                 "filter_thinking": filter_thinking,
             }
 
-            # Only pass workspace_dir to channels that support it
+            # 仅向支持 workspace_dir 的频道传递该参数
             import inspect
 
             sig = inspect.signature(ch_cls.from_config)
@@ -228,7 +240,7 @@ class ChannelManager:
         return cls(channels)
 
     def _make_enqueue_cb(self, channel_id: str) -> Callable[[Any], None]:
-        """Return a callback that enqueues payload for the given channel."""
+        """返回一个将载荷入队到指定频道的匿名回调函数。"""
 
         def cb(payload: Any) -> None:
             self.enqueue(channel_id, payload)
@@ -236,12 +248,10 @@ class ChannelManager:
         return cb
 
     def _enqueue_one(self, channel_id: str, payload: Any) -> None:
-        """Run on event loop: enqueue or append to pending if session in
-        progress.
-        """
+        """在事件循环中运行：入队，或者在会话处理中时追加到待处理列表。"""
         q = self._queues.get(channel_id)
         if not q:
-            logger.debug("enqueue: no queue for channel=%s", channel_id)
+            logger.debug("enqueue: channel=%s 没有对应的队列", channel_id)
             return
         ch = next(
             (c for c in self.channels if c.channel == channel_id),
@@ -250,6 +260,8 @@ class ChannelManager:
         if not ch:
             q.put_nowait(payload)
             return
+
+        # 获取防抖键，用于判断是否属于同一对话
         key = ch.get_debounce_key(payload)
         if channel_id == "dingtalk" and isinstance(payload, dict):
             logger.info(
@@ -258,27 +270,31 @@ class ChannelManager:
                 key,
                 (channel_id, key) in self._in_progress,
                 bool(payload.get("session_webhook")),
-                "pending"
-                if (channel_id, key) in self._in_progress
-                else "queue",
+                "pending" if (channel_id, key) in self._in_progress else "queue",
             )
+
+        # 如果该会话正在被某个工作协程处理，则暂存到 pending
         if (channel_id, key) in self._in_progress:
             self._pending.setdefault((channel_id, key), []).append(payload)
             return
+
+        # 否则直接入队
         q.put_nowait(payload)
 
     def enqueue(self, channel_id: str, payload: Any) -> None:
-        """Enqueue a payload for the channel. Thread-safe (e.g. from sync
-        WebSocket or polling thread). If this session is already being
-        processed, payload is held in pending and merged when the worker
-        finishes. Call after start_all().
+        """将载荷入队到频道。
+
+        线程安全（例如从同步 WebSocket 或轮询线程调用）。
+        如果此会话已在处理中，载荷将被持有在 pending 中，并在工作协程完成时合并。
+        请在调用 start_all() 后使用。
         """
         if not self._queues.get(channel_id):
-            logger.debug("enqueue: no queue for channel=%s", channel_id)
+            logger.debug("enqueue: channel=%s 没有对应的队列", channel_id)
             return
         if self._loop is None:
-            logger.warning("enqueue: loop not set for channel=%s", channel_id)
+            logger.warning("enqueue: channel=%s 的事件循环未设置", channel_id)
             return
+        # 线程安全地在事件循环中调度入队操作
         self._loop.call_soon_threadsafe(
             self._enqueue_one,
             channel_id,
@@ -290,54 +306,66 @@ class ChannelManager:
         channel_id: str,
         worker_index: int,
     ) -> None:
-        """
-        Run one consumer worker: pop payload, drain queue of same session,
-        mark session in progress, merge batch (native or requests), process
-        once, then flush any pending for this session (merged) back to queue.
-        Multiple workers per channel allow different sessions in parallel.
+        """运行一个消费者工作协程。
+
+        流程：取出载荷 -> 排空队列中相同会话的后续消息 -> 标记会话处理中 -> 批处理合并
+        -> 执行一次处理 -> 将期间产生的 pending 消息（已合并）重新入队。
+        每个频道多个工作协程允许并行处理不同的会话。
         """
         q = self._queues.get(channel_id)
         if not q:
             return
         while True:
             try:
+                # 等待并获取队列中的下一个任务
                 payload = await q.get()
                 ch = await self.get_channel(channel_id)
                 if not ch:
                     continue
+
                 key = ch.get_debounce_key(payload)
+                # 获取该会话的锁，确保同一时间只有一个协程在处理该会话
                 key_lock = self._key_locks.setdefault(
                     (channel_id, key),
                     asyncio.Lock(),
                 )
                 async with key_lock:
                     self._in_progress.add((channel_id, key))
+                    # 尝试一次性取出队列中所有属于该会话的消息进行批处理
                     batch = _drain_same_key(q, ch, key, payload)
+
                 try:
                     await _process_batch(ch, batch)
                 finally:
+                    # 处理结束，标记完成并清理 pending
                     self._in_progress.discard((channel_id, key))
                     pending = self._pending.pop((channel_id, key), [])
+                    # 将处理期间新产生的消息合并后放回队列前端，以便下次循环立即处理
                     _put_pending_merged(ch, q, pending)
             except asyncio.CancelledError:
                 break
             except Exception:
                 logger.exception(
-                    "channel consume_one failed: channel=%s worker=%s",
+                    "频道 consume_one 失败: channel=%s worker=%s",
                     channel_id,
                     worker_index,
                 )
 
     async def start_all(self) -> None:
+        """启动所有频道的队列和消费者工作协程。"""
         self._loop = asyncio.get_running_loop()
         async with self._lock:
             snapshot = list(self.channels)
+
+        # 1. 为每个频道创建异步队列并设置入队回调
         for ch in snapshot:
             if getattr(ch, "uses_manager_queue", True):
                 self._queues[ch.channel] = asyncio.Queue(
                     maxsize=_CHANNEL_QUEUE_MAXSIZE,
                 )
                 ch.set_enqueue(self._make_enqueue_cb(ch.channel))
+
+        # 2. 为每个频道启动消费者工作协程
         for ch in snapshot:
             if ch.channel in self._queues:
                 for w in range(_CONSUMER_WORKERS_PER_CHANNEL):
@@ -346,22 +374,28 @@ class ChannelManager:
                         name=f"channel_consumer_{ch.channel}_{w}",
                     )
                     self._consumer_tasks.append(task)
+
         logger.debug(
-            "starting channels=%s queues=%s",
+            "正在启动频道=%s 队列=%s",
             [g.channel for g in snapshot],
             list(self._queues.keys()),
         )
+
+        # 3. 启动频道底层的轮询或连接
         for g in snapshot:
             try:
                 await g.start()
             except Exception:
-                logger.exception(f"failed to start channels={g.channel}")
+                logger.exception(f"启动频道失败: {g.channel}")
 
     async def stop_all(self) -> None:
+        """停止所有频道和消费者协程。"""
         self._in_progress.clear()
         self._pending.clear()
+        # 取消所有消费者任务
         for task in self._consumer_tasks:
             task.cancel()
+
         if self._consumer_tasks:
             _, pending = await asyncio.wait(
                 self._consumer_tasks,
@@ -370,11 +404,13 @@ class ChannelManager:
             )
             if pending:
                 logger.warning(
-                    "stop_all: %s consumer task(s) still pending after 5s",
+                    "stop_all: 5秒后仍有 %s 个消费者任务未完成",
                     len(pending),
                 )
+
         self._consumer_tasks.clear()
         self._queues.clear()
+
         async with self._lock:
             snapshot = list(self.channels)
         for ch in snapshot:
@@ -386,11 +422,13 @@ class ChannelManager:
             except asyncio.CancelledError:
                 pass
             except Exception:
-                logger.exception(f"failed to stop channels={ch.channel}")
+                logger.exception(f"停止频道失败: {ch.channel}")
 
+        # 逆序停止频道
         await asyncio.gather(*[_stop(g) for g in reversed(snapshot)])
 
     async def get_channel(self, channel: str) -> Optional[BaseChannel]:
+        """根据名称获取频道实例。"""
         async with self._lock:
             for ch in self.channels:
                 if ch.channel == channel:
@@ -401,17 +439,13 @@ class ChannelManager:
         self,
         new_channel: BaseChannel,
     ) -> None:
-        """Replace a single channel by name.
+        """根据名称替换单个频道。
 
-        Flow: ensure queue+enqueue for new channel → start new (outside lock)
-        → swap + stop old (inside lock). Lock only guards the swap+stop.
-
-        Args:
-            new_channel: New channel instance to replace with
+        流程：确保新频道的队列/入队回调 -> 启动新频道（在锁外，可能较慢）
+        -> 替换并停止旧频道（在锁内）。
         """
         new_channel_name = new_channel.channel
-        # 1) Ensure queue and enqueue callback before start() so the channel
-        #    (e.g. DingTalk) registers its handler with a valid callback.
+        # 1) 启动前确保队列和入队回调已准备好，以便频道（如钉钉）注册合法的回调句柄。
         if new_channel_name not in self._queues:
             if getattr(new_channel, "uses_manager_queue", True):
                 self._queues[new_channel_name] = asyncio.Queue(
@@ -425,13 +459,13 @@ class ChannelManager:
                     self._consumer_tasks.append(task)
         new_channel.set_enqueue(self._make_enqueue_cb(new_channel_name))
 
-        # 2) Start new channel outside lock (may be slow, e.g. DingTalk stream)
-        logger.info(f"Pre-starting new channel: {new_channel_name}")
+        # 2) 在锁外预启动新频道（可能涉及耗时的流式连接建立等）
+        logger.info(f"正在预启动新频道: {new_channel_name}")
         try:
             await new_channel.start()
         except Exception:
             logger.exception(
-                f"Failed to start new channel: {new_channel_name}",
+                f"启动新频道失败: {new_channel_name}",
             )
             try:
                 await new_channel.stop()
@@ -439,7 +473,7 @@ class ChannelManager:
                 pass
             raise
 
-        # 3) Swap + stop old inside lock
+        # 3) 在锁内执行切换并停止旧频道
         async with self._lock:
             old_channel = None
             for i, ch in enumerate(self.channels):
@@ -449,17 +483,17 @@ class ChannelManager:
                     break
 
             if old_channel is None:
-                logger.info(f"Adding new channel: {new_channel_name}")
+                logger.info(f"正在添加新频道: {new_channel_name}")
                 self.channels.append(new_channel)
             else:
-                logger.info(f"Stopping old channel: {old_channel.channel}")
+                logger.info(f"正在停止旧频道: {old_channel.channel}")
                 try:
                     await old_channel.stop()
                 except asyncio.CancelledError:
                     pass
                 except Exception:
                     logger.exception(
-                        f"Failed to stop old channel: {old_channel.channel}",
+                        f"停止旧频道失败: {old_channel.channel}",
                     )
 
     async def send_event(
@@ -471,12 +505,16 @@ class ChannelManager:
         event: Any,
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
+        """向特定频道发送 Runner 事件（非流式）。"""
         ch = await self.get_channel(channel)
         if not ch:
-            raise KeyError(f"channel not found: {channel}")
+            raise KeyError(f"未找到频道: {channel}")
+
         merged_meta = dict(meta or {})
         merged_meta["session_id"] = session_id
         merged_meta["user_id"] = user_id
+
+        # 合并机器人前缀配置
         bot_prefix = getattr(ch, "bot_prefix", None) or getattr(
             ch,
             "_bot_prefix",
@@ -484,6 +522,7 @@ class ChannelManager:
         )
         if bot_prefix and "bot_prefix" not in merged_meta:
             merged_meta["bot_prefix"] = bot_prefix
+
         await ch.send_event(
             user_id=user_id,
             session_id=session_id,
@@ -500,31 +539,26 @@ class ChannelManager:
         text: str,
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Send plain text to a specific channel
-        (used for scheduled jobs like task_type='text').
-        """
+        """向特定频道发送纯文本消息（用于定时任务等场景）。"""
         ch = await self.get_channel(channel.lower())
         if not ch:
-            raise KeyError(f"channel not found: {channel}")
+            raise KeyError(f"未找到频道: {channel}")
 
-        # Convert (user_id, session_id) into the channel-specific target handle
+        # 将 (user_id, session_id) 映射为频道特定的目标标识（to_handle）
         to_handle = ch.to_handle_from_target(
             user_id=user_id,
             session_id=session_id,
         )
         ch_name = getattr(ch, "channel", channel)
         logger.info(
-            "channel send_text: channel=%s user_id=%s session_id=%s "
-            "to_handle=%s",
+            "频道 send_text: channel=%s user_id=%s session_id=%s " "to_handle=%s",
             ch_name,
             (user_id or "")[:40],
             (session_id or "")[:40],
             (to_handle or "")[:60],
         )
 
-        # Keep the same behavior as the agent pipeline:
-        # if the channel has a fixed bot prefix, merge it into meta so
-        # send_content_parts can use it.
+        # 保持与智能体流水线一致的行为：如果有固定前缀，则合并到元数据
         merged_meta = dict(meta or {})
         bot_prefix = getattr(ch, "bot_prefix", None) or getattr(
             ch,
@@ -536,8 +570,7 @@ class ChannelManager:
         merged_meta["session_id"] = session_id
         merged_meta["user_id"] = user_id
 
-        # Send as content parts (single text part; use TextContent so channel
-        # getattr(p, "type") / getattr(p, "text") work)
+        # 作为内容部分发送（单个文本部分；使用 TextContent 以确保频道的方法能正常获取类型和文本）
         await ch.send_content_parts(
             to_handle,
             [TextContent(type=ContentType.TEXT, text=text)],

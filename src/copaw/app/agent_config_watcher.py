@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Watch agent.json for changes and auto-reload agent components.
+"""监听 agent.json 文件的变化并自动重载智能体组件。
 
-This watcher monitors an agent's workspace/agent.json file for changes
-and automatically reloads channels, heartbeat, and other configurations
-without requiring manual restart.
+该监听器监控智能体工作目录下的 agent.json 文件，一旦检测到变化，
+就会自动重新加载频道、心跳等配置，而无需手动重启应用。
 """
 
 from __future__ import annotations
@@ -21,22 +20,21 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# How often to poll (seconds)
+# 默认轮询间隔（秒）
 DEFAULT_POLL_INTERVAL = 2.0
 
 
 def _heartbeat_hash(hb: Optional[HeartbeatConfig]) -> int:
-    """Hash of heartbeat config for change detection."""
+    """计算心跳配置的哈希值，用于检测变更。"""
     if hb is None:
         return hash("None")
     return hash(str(hb.model_dump(mode="json")))
 
 
 class AgentConfigWatcher:
-    """Poll agent.json mtime and reload changed configs automatically.
+    """轮询 agent.json 的修改时间，并自动重载发生变更的配置。
 
-    This watcher is agent-scoped and monitors a specific agent's
-    workspace/agent.json file for configuration changes.
+    该监听器以智能体为作用域，监控特定智能体工作目录下的 agent.json 文件。
     """
 
     def __init__(
@@ -47,14 +45,14 @@ class AgentConfigWatcher:
         cron_manager: Any = None,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
     ):
-        """Initialize agent config watcher.
+        """初始化智能体配置监听器。
 
-        Args:
-            agent_id: Agent ID to monitor
-            workspace_dir: Path to agent's workspace directory
-            channel_manager: ChannelManager instance for this agent
-            cron_manager: CronManager instance for this agent (optional)
-            poll_interval: How often to check for changes (seconds)
+        参数:
+            agent_id: 智能体 ID
+            workspace_dir: 智能体工作目录的路径
+            channel_manager: 该智能体的 ChannelManager 实例
+            cron_manager: 该智能体的 CronManager 实例（可选）
+            poll_interval: 检查变更的频率（秒）
         """
         self._agent_id = agent_id
         self._workspace_dir = workspace_dir
@@ -64,27 +62,27 @@ class AgentConfigWatcher:
         self._poll_interval = poll_interval
         self._task: Optional[asyncio.Task] = None
 
-        # Snapshot of the last known config (for diffing)
+        # 上次已知配置的快照（用于对比差异）
         self._last_channels: Optional[ChannelConfig] = None
         self._last_channels_hash: Optional[int] = None
         self._last_heartbeat_hash: Optional[int] = None
-        # mtime of agent.json at last check
+        # 上次检查时 agent.json 的修改时间 (mtime)
         self._last_mtime: float = 0.0
 
     async def start(self) -> None:
-        """Take initial snapshot and start the polling task."""
+        """记录初始快照并启动轮询任务。"""
         self._snapshot()
         self._task = asyncio.create_task(
             self._poll_loop(),
             name=f"agent_config_watcher_{self._agent_id}",
         )
         logger.info(
-            f"AgentConfigWatcher started for agent {self._agent_id} "
-            f"(poll={self._poll_interval}s, path={self._config_path})",
+            f"AgentConfigWatcher 已为智能体 {self._agent_id} 启动 "
+            f"(轮询间隔={self._poll_interval}s, 路径={self._config_path})",
         )
 
     async def stop(self) -> None:
-        """Stop the polling task."""
+        """停止轮询任务。"""
         if self._task:
             self._task.cancel()
             try:
@@ -92,14 +90,14 @@ class AgentConfigWatcher:
             except asyncio.CancelledError:
                 pass
             self._task = None
-        logger.info(f"AgentConfigWatcher stopped for agent {self._agent_id}")
+        logger.info(f"AgentConfigWatcher 已为智能体 {self._agent_id} 停止")
 
     # ------------------------------------------------------------------
-    # Internal methods
+    # 内部方法
     # ------------------------------------------------------------------
 
     def _snapshot(self) -> None:
-        """Load current agent config; record mtime and hashes."""
+        """加载当前智能体配置；记录修改时间和哈希值。"""
         try:
             self._last_mtime = self._config_path.stat().st_mtime
         except FileNotFoundError:
@@ -123,8 +121,7 @@ class AgentConfigWatcher:
             )
         except Exception:
             logger.exception(
-                f"AgentConfigWatcher: failed to load initial config "
-                f"for agent {self._agent_id}",
+                f"AgentConfigWatcher: 智能体 {self._agent_id} 初始配置加载失败",
             )
             self._last_channels = None
             self._last_channels_hash = None
@@ -132,12 +129,12 @@ class AgentConfigWatcher:
 
     @staticmethod
     def _channels_hash(channels: ChannelConfig) -> int:
-        """Fast hash of channels section for quick change detection."""
+        """快速计算频道配置部分的哈希值，用于快速检测变更。"""
         return hash(str(channels.model_dump(mode="json")))
 
     @staticmethod
     def _channel_dump(ch: Any) -> Any:
-        """Return JSON-serializable dict for channel config, or None."""
+        """将频道配置转换为可序列化的字典，如果为 None 则返回 None。"""
         if ch is None:
             return None
         if isinstance(ch, dict):
@@ -153,30 +150,32 @@ class AgentConfigWatcher:
         new_channels: ChannelConfig,
         old_ch: Any,
     ) -> None:
-        """Reload a single channel; on failure revert new_channels entry."""
+        """重载单个频道；如果失败，则回滚配置项。"""
         try:
             old_channel = await self._channel_manager.get_channel(name)
             if old_channel is None:
                 logger.warning(
                     f"AgentConfigWatcher ({self._agent_id}): "
-                    f"channel '{name}' not found, skip",
+                    f"未找到频道 '{name}'，跳过",
                 )
                 return
+            # 使用新配置克隆并替换
             new_channel = old_channel.clone(new_ch)
             await self._channel_manager.replace_channel(new_channel)
             logger.info(
                 f"AgentConfigWatcher ({self._agent_id}): "
-                f"channel '{name}' reloaded",
+                f"频道 '{name}' 已重载",
             )
         except Exception:
             logger.exception(
                 f"AgentConfigWatcher ({self._agent_id}): "
-                f"failed to reload channel '{name}'",
+                f"频道 '{name}' 重载失败",
             )
+            # 失败时尝试恢复旧配置
             setattr(new_channels, name, old_ch if old_ch else new_ch)
 
     async def _apply_channel_changes(self, agent_config: Any) -> None:
-        """Diff channels and reload changed ones; update snapshot."""
+        """对比频道差异并重载发生变更的频道；更新快照。"""
         if not agent_config.channels:
             return
 
@@ -204,19 +203,21 @@ class AgentConfigWatcher:
                 continue
             new_dump = self._channel_dump(new_ch)
             old_dump = self._channel_dump(old_ch)
+            # 如果配置内容一致，则无需重载
             if new_dump is not None and new_dump == old_dump:
                 continue
             logger.info(
                 f"AgentConfigWatcher ({self._agent_id}): "
-                f"channel '{name}' config changed, reloading",
+                f"频道 '{name}' 配置已更改，正在重载",
             )
             await self._reload_one_channel(name, new_ch, new_channels, old_ch)
 
+        # 更新快照
         self._last_channels = new_channels.model_copy(deep=True)
         self._last_channels_hash = self._channels_hash(new_channels)
 
     async def _apply_heartbeat_change(self, agent_config: Any) -> None:
-        """Update heartbeat hash and reschedule if changed."""
+        """更新心跳哈希，如果发生变化则重新调度心跳。"""
         new_hb_hash = _heartbeat_hash(agent_config.heartbeat)
         if (
             self._cron_manager is not None
@@ -227,18 +228,18 @@ class AgentConfigWatcher:
                 await self._cron_manager.reschedule_heartbeat()
                 logger.info(
                     f"AgentConfigWatcher ({self._agent_id}): "
-                    f"heartbeat rescheduled",
+                    f"心跳已重新调度",
                 )
             except Exception:
                 logger.exception(
                     f"AgentConfigWatcher ({self._agent_id}): "
-                    f"failed to reschedule heartbeat",
+                    f"重新调度心跳失败",
                 )
         else:
             self._last_heartbeat_hash = new_hb_hash
 
     async def _poll_loop(self) -> None:
-        """Main polling loop."""
+        """主轮询循环。"""
         while True:
             try:
                 await asyncio.sleep(self._poll_interval)
@@ -246,16 +247,17 @@ class AgentConfigWatcher:
             except Exception:
                 logger.exception(
                     f"AgentConfigWatcher ({self._agent_id}): "
-                    f"poll iteration failed",
+                    f"轮询迭代失败",
                 )
 
     async def _check(self) -> None:
-        """Check for config changes and reload if needed."""
+        """检查配置变更并在需要时重载。"""
         try:
             mtime = self._config_path.stat().st_mtime
         except FileNotFoundError:
             return
 
+        # 如果文件修改时间没变，则直接返回
         if mtime == self._last_mtime:
             return
 
@@ -266,11 +268,11 @@ class AgentConfigWatcher:
         except Exception:
             logger.exception(
                 f"AgentConfigWatcher ({self._agent_id}): "
-                f"failed to parse agent.json",
+                f"解析 agent.json 失败",
             )
             return
 
-        # Apply changes
+        # 应用变更
         if self._channel_manager:
             await self._apply_channel_changes(agent_config)
         if self._cron_manager:

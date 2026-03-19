@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-branches,too-many-statements
 """
-Pluggable message renderer: Message -> sendable parts (runtime Content).
-Style/capabilities control markdown, emoji, code fence.
+可插拔的消息渲染器：将 Message 转换为可发送的部分（运行时 Content）。
+通过 Style/capabilities 控制 Markdown、Emoji、代码块等的渲染。
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from agentscope_runtime.engine.schemas.agent_schemas import (
 
 logger = logging.getLogger(__name__)
 
-# Same union as base.OutgoingContentPart (renderer must not import base).
+# 与 base.OutgoingContentPart 相同的联合类型（渲染器不能导入 base 以避免循环依赖）。
 _OutgoingPart = Union[
     TextContent,
     ImageContent,
@@ -36,15 +36,15 @@ _OutgoingPart = Union[
 
 @dataclass
 class RenderStyle:
-    """Channel capabilities for rendering (no hardcoded markdown/emoji)."""
+    """频道的渲染能力配置（不硬编码 Markdown/Emoji）。"""
 
-    show_tool_details: bool = True
-    supports_markdown: bool = True
-    supports_code_fence: bool = True
-    use_emoji: bool = True
-    filter_tool_messages: bool = False
-    filter_thinking: bool = False
-    internal_tools: frozenset = frozenset()
+    show_tool_details: bool = True  # 是否显示工具执行细节
+    supports_markdown: bool = True  # 是否支持 Markdown
+    supports_code_fence: bool = True  # 是否支持代码块围栏 (```)
+    use_emoji: bool = True  # 是否使用 Emoji
+    filter_tool_messages: bool = False  # 是否过滤掉工具消息
+    filter_thinking: bool = False  # 是否过滤掉思考过程 (Thinking)
+    internal_tools: frozenset = frozenset()  # 内部工具集合（通常不向用户展示其产出的媒体内容）
 
 
 def _fmt_tool_call(
@@ -52,6 +52,7 @@ def _fmt_tool_call(
     args_preview: str,
     style: RenderStyle,
 ) -> str:
+    """格式化工具调用消息。"""
     if style.supports_markdown and style.use_emoji:
         return f"🔧 **{name}**\n```\n{args_preview}\n```"
     if style.supports_markdown:
@@ -62,6 +63,7 @@ def _fmt_tool_call(
 
 
 def _fmt_tool_output_label(name: str, style: RenderStyle) -> str:
+    """格式化工具输出的标签。"""
     if style.use_emoji:
         return f"✅ **{name}**:"
     if style.supports_markdown:
@@ -70,6 +72,7 @@ def _fmt_tool_output_label(name: str, style: RenderStyle) -> str:
 
 
 def _fmt_code_block(preview: str, style: RenderStyle) -> str:
+    """格式化代码块内容。"""
     if style.supports_code_fence:
         return f"\n```\n{preview}\n```"
     return f"\n{preview}"
@@ -77,21 +80,22 @@ def _fmt_code_block(preview: str, style: RenderStyle) -> str:
 
 class MessageRenderer:
     """
-    Converts a Message (object=='message') into sendable parts.
-    Style controls markdown/emoji/code fence; no hardcoded format.
+    将 Message (object=='message') 转换为可发送的部分。
+    Style 控制 Markdown/Emoji/代码块的启用；不包含硬编码格式。
     """
 
     def __init__(self, style: RenderStyle | None = None):
         self.style = style or RenderStyle()
 
     def message_to_parts(self, message: Any) -> List[_OutgoingPart]:
-        """Convert Message to list of sendable parts (runtime Content)."""
+        """将 Message 转换为可发送部分（运行时 Content）的列表。"""
         from agentscope_runtime.engine.schemas.agent_schemas import MessageType
 
         msg_type = getattr(message, "type", None)
         content = getattr(message, "content", None) or []
         s = self.style
 
+        # 如果开启了思考过滤且消息类型为推理消息，则跳过
         if s.filter_thinking and msg_type == MessageType.REASONING:
             return []
 
@@ -102,6 +106,7 @@ class MessageRenderer:
         )
 
         def _parts_for_tool_call(content_list: list) -> List[_OutgoingPart]:
+            """为工具调用创建内容部分。"""
             out: List[_OutgoingPart] = []
             for c in content_list:
                 if getattr(c, "type", None) != ContentType.DATA:
@@ -120,6 +125,7 @@ class MessageRenderer:
             return out
 
         def _blocks_to_parts(blocks: list) -> List[_OutgoingPart]:
+            """将内容块（blocks）转换为内容部分。支持文本、图像、音频、视频、文件和思考。"""
             result: List[_OutgoingPart] = []
             for b in blocks:
                 if not isinstance(b, dict):
@@ -164,6 +170,7 @@ class MessageRenderer:
             return result
 
         def _parts_for_tool_output(content_list: list) -> List[_OutgoingPart]:
+            """为工具输出创建内容部分。"""
             out: List[_OutgoingPart] = []
             for c in content_list:
                 if getattr(c, "type", None) != ContentType.DATA:
@@ -177,6 +184,7 @@ class MessageRenderer:
                 except json.JSONDecodeError:
                     pass
 
+                # 如果输出是列表，则可能是多媒体内容块
                 if isinstance(output, list):
                     block_parts = _blocks_to_parts(output)
                     if s.show_tool_details:
@@ -193,8 +201,7 @@ class MessageRenderer:
                             ContentType.VIDEO,
                             ContentType.FILE,
                         )
-                        # Internal tools (e.g. view_image) produce
-                        # media for the LLM, not the user — skip.
+                        # 内部工具（如 view_image）生成的媒体是给 LLM 看的，不是给用户的，故跳过。
                         media_parts = (
                             []
                             if name in s.internal_tools
@@ -243,6 +250,7 @@ class MessageRenderer:
                     )
             return out
 
+        # 处理工具调用类消息
         if msg_type in (
             MessageType.FUNCTION_CALL,
             MessageType.PLUGIN_CALL,
@@ -255,6 +263,7 @@ class MessageRenderer:
                 parts = [TextContent(text=f"[{msg_type}]")]
             return parts
 
+        # 处理工具输出类消息
         if msg_type in (
             MessageType.FUNCTION_CALL_OUTPUT,
             MessageType.PLUGIN_CALL_OUTPUT,
@@ -295,6 +304,7 @@ class MessageRenderer:
                 parts = [TextContent(text=f"[{msg_type}]")]
             return parts
 
+        # 处理普通消息
         result: List[_OutgoingPart] = []
         for c in content:
             ctype = getattr(c, "type", None)
@@ -354,7 +364,7 @@ class MessageRenderer:
         parts: List[_OutgoingPart],
         prefix: str = "",
     ) -> str:
-        """Merge text/refusal parts and append media as fallback text."""
+        """合并文本/拒绝部分，并将媒体内容作为回退文本追加。"""
         text_parts: List[str] = []
         for p in parts:
             t = getattr(p, "type", None)

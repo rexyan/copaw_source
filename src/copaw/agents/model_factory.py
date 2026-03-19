@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Factory for creating chat models and formatters.
+"""用于创建聊天模型和格式化器（Formatter）的工厂模块。
 
-This module provides a unified factory for creating chat model instances
-and their corresponding formatters based on configuration.
+该模块提供了一个统一的工厂方法，用于根据配置创建聊天模型实例及其对应的格式化器。
 
-Example:
+示例：
     >>> from copaw.agents.model_factory import create_model_and_formatter
     >>> model, formatter = create_model_and_formatter()
 """
@@ -19,17 +18,18 @@ from agentscope.model import ChatModelBase, OpenAIChatModel
 from agentscope.message import Msg
 import agentscope
 
+# 尝试导入不同平台的格式化器和模型，处理可选依赖
 try:
     from agentscope.formatter import AnthropicChatFormatter
     from agentscope.model import AnthropicChatModel
-except ImportError:  # pragma: no cover - compatibility fallback
+except ImportError:  # pragma: no cover - 兼容性回退
     AnthropicChatFormatter = None
     AnthropicChatModel = None
 
 try:
     from agentscope.formatter import GeminiChatFormatter
     from agentscope.model import GeminiChatModel
-except ImportError:  # pragma: no cover - compatibility fallback
+except ImportError:  # pragma: no cover - 兼容性回退
     GeminiChatFormatter = None
     GeminiChatModel = None
 
@@ -41,17 +41,21 @@ from ..token_usage import TokenRecordingModelWrapper
 
 def _file_url_to_path(url: str) -> str:
     """
-    Strip file:// to path. On Windows file:///C:/path -> C:/path not /C:/path.
+    将 file:// 协议的 URL 转换为本地路径。
+    在 Windows 上，file:///C:/path 会转换为 C:/path 而不是 /C:/path。
     """
     s = url.removeprefix("file://")
-    # Windows: file:///C:/path yields "/C:/path"; remove leading slash.
+    # Windows 路径处理：如果以 / 开头且紧跟盘符（如 /C:），则移除领先的斜杠
     if len(s) >= 3 and s.startswith("/") and s[1].isalpha() and s[2] == ":":
         s = s[1:]
     return s
 
 
 def _monkey_patch(func):
-    """A monkey patch wrapper for agentscope <= 1.0.16dev"""
+    """针对 agentscope <= 1.0.16dev 的 Monkey Patch 包装器。
+    
+    主要用于处理消息内容中 file:// 协议的路径转换问题。
+    """
 
     @wraps(func)
     async def wrapper(
@@ -64,6 +68,7 @@ def _monkey_patch(func):
                 continue
             if isinstance(msg.content, list):
                 for block in msg.content:
+                    # 将音视频和图片的本地文件 URL 转换为系统路径
                     if (
                         block["type"] in ["audio", "image", "video"]
                         and block.get("source", {}).get("type") == "url"
@@ -76,6 +81,7 @@ def _monkey_patch(func):
     return wrapper
 
 
+# 如果版本匹配，应用 Monkey Patch
 if agentscope.__version__ in ["1.0.16dev", "1.0.16"]:
     OpenAIChatFormatter.format = _monkey_patch(OpenAIChatFormatter.format)
 
@@ -83,7 +89,7 @@ if agentscope.__version__ in ["1.0.16dev", "1.0.16"]:
 logger = logging.getLogger(__name__)
 
 
-# Mapping from chat model class to formatter class
+# 聊天模型类到其对应格式化器类的映射
 _CHAT_MODEL_FORMATTER_MAP: dict[Type[ChatModelBase], Type[FormatterBase]] = {
     OpenAIChatModel: OpenAIChatFormatter,
 }
@@ -96,13 +102,13 @@ if GeminiChatModel is not None and GeminiChatFormatter is not None:
 def _get_formatter_for_chat_model(
     chat_model_class: Type[ChatModelBase],
 ) -> Type[FormatterBase]:
-    """Get the appropriate formatter class for a chat model.
+    """获取聊天模型对应的格式化器类。
 
-    Args:
-        chat_model_class: The chat model class
+    参数:
+        chat_model_class: 聊天模型类
 
-    Returns:
-        Corresponding formatter class, defaults to OpenAIChatFormatter
+    返回:
+        对应的格式化器类，默认为 OpenAIChatFormatter
     """
     return _CHAT_MODEL_FORMATTER_MAP.get(
         chat_model_class,
@@ -113,32 +119,31 @@ def _get_formatter_for_chat_model(
 def _create_file_block_support_formatter(
     base_formatter_class: Type[FormatterBase],
 ) -> Type[FormatterBase]:
-    """Create a formatter class with file block support.
+    """创建一个支持文件块（file block）的格式化器类。
 
-    This factory function extends any Formatter class to support file blocks
-    in tool results, which are not natively supported by AgentScope.
+    该工厂方法扩展了现有的格式化器类，以支持工具结果中的文件块，
+    这在 AgentScope 原生版本中尚未完全支持。
 
-    Args:
-        base_formatter_class: Base formatter class to extend
+    参数:
+        base_formatter_class: 要扩展的基础格式化器类
 
-    Returns:
-        Enhanced formatter class with file block support
+    返回:
+        增强后的、支持文件块的格式化器类
     """
 
     class FileBlockSupportFormatter(base_formatter_class):
-        """Formatter with file block support for tool results."""
+        """支持工具结果文件块的格式化器。"""
 
         # pylint: disable=too-many-branches
         async def _format(self, msgs):
-            """Override to sanitize tool messages, handle thinking blocks,
-            and relay ``extra_content`` (Gemini thought_signature).
+            """重写格式化方法，以清理工具消息、处理思考块（thinking blocks）
+            并透传 extra_content（如 Gemini 的思考签名）。
 
-            This prevents OpenAI API errors from improperly paired
-            tool messages, preserves reasoning_content from "thinking"
-            blocks that the base formatter skips, and ensures
-            ``extra_content`` on tool_use blocks (e.g. Gemini
-            thought_signature) is carried through to the API request.
+            这可以防止由于工具消息配对不当导致的 OpenAI API 错误，
+            保留被基础格式化器跳过的“思考”块中的推理内容，
+            并确保工具调用块上的 extra_content 能够传递到 API 请求中。
             """
+            # 清理工具消息序列
             msgs = _sanitize_tool_messages(msgs)
 
             reasoning_contents = {}
@@ -146,12 +151,14 @@ def _create_file_block_support_formatter(
             for msg in msgs:
                 if msg.role != "assistant":
                     continue
+                # 提取思考块中的内容
                 for block in msg.get_content_blocks():
                     if block.get("type") == "thinking":
                         thinking = block.get("thinking", "")
                         if thinking:
                             reasoning_contents[id(msg)] = thinking
                         break
+                # 提取工具调用中的额外内容（如 Gemini 签名）
                 for block in msg.get_content_blocks():
                     if (
                         block.get("type") == "tool_use"
@@ -159,8 +166,10 @@ def _create_file_block_support_formatter(
                     ):
                         extra_contents[block["id"]] = block["extra_content"]
 
+            # 调用父类格式化逻辑
             messages = await super()._format(msgs)
 
+            # 将 extra_content 回填到工具调用中
             if extra_contents:
                 for message in messages:
                     for tc in message.get("tool_calls", []):
@@ -168,6 +177,7 @@ def _create_file_block_support_formatter(
                         if ec:
                             tc["extra_content"] = ec
 
+            # 注入推理内容（reasoning_content）
             if reasoning_contents:
                 in_assistant = [m for m in msgs if m.role == "assistant"]
                 out_assistant = [
@@ -175,9 +185,8 @@ def _create_file_block_support_formatter(
                 ]
                 if len(in_assistant) != len(out_assistant):
                     logger.warning(
-                        "Assistant message count mismatch after formatting "
-                        "(%d before, %d after). "
-                        "Skipping reasoning_content injection.",
+                        "格式化后助手消息数量不匹配 (格式化前 %d, 格式化后 %d)。"
+                        "跳过推理内容注入。",
                         len(in_assistant),
                         len(out_assistant),
                     )
@@ -190,46 +199,47 @@ def _create_file_block_support_formatter(
                         if reasoning:
                             out_msg["reasoning_content"] = reasoning
 
+            # 移除 OpenAI 兼容 API 可能不接受的消息层级 name 字段
             return _strip_top_level_message_name(messages)
 
         @staticmethod
         def convert_tool_result_to_string(
             output: str | list[dict],
         ) -> tuple[str, Sequence[Tuple[str, dict]]]:
-            """Extend parent class to support file blocks.
+            """扩展父类方法以支持文件块。
 
-            Uses try-first strategy for compatibility with parent class.
+            采用“先尝试”策略以保持与父类的兼容性。
 
-            Args:
-                output: Tool result output (string or list of blocks)
+            参数:
+                output: 工具执行结果（字符串或内容块列表）
 
-            Returns:
-                Tuple of (text_representation, multimodal_data)
+            返回:
+                (文本表示, 多模态数据) 的元组
             """
             if isinstance(output, str):
                 return output, []
 
-            # Try parent class method first
+            # 首先尝试使用父类的方法
             try:
                 return base_formatter_class.convert_tool_result_to_string(
                     output,
                 )
             except ValueError as e:
+                # 如果是由于不支持文件类型导致的错误，则进入自定义处理逻辑
                 if "Unsupported block type: file" not in str(e):
                     raise
 
-                # Handle output containing file blocks
                 textual_output = []
                 multimodal_data = []
 
                 for block in output:
                     if not isinstance(block, dict) or "type" not in block:
                         raise ValueError(
-                            f"Invalid block: {block}, "
-                            "expected a dict with 'type' key",
+                            f"无效的内容块: {block}，预期包含 'type' 键的字典",
                         ) from e
 
                     if block["type"] == "file":
+                        # 处理文件块，生成文本提示并记录多模态引用
                         file_path = block.get("path", "") or block.get(
                             "url",
                             "",
@@ -237,12 +247,12 @@ def _create_file_block_support_formatter(
                         file_name = block.get("name", file_path)
 
                         textual_output.append(
-                            f"The returned file '{file_name}' "
-                            f"can be found at: {file_path}",
+                            f"返回的文件 '{file_name}' "
+                            f"可以在此处找到: {file_path}",
                         )
                         multimodal_data.append((file_path, block))
                     else:
-                        # Delegate other block types to parent class
+                        # 对于其他块类型，委托给父类处理
                         (
                             text,
                             data,
@@ -262,6 +272,7 @@ def _create_file_block_support_formatter(
                         multimodal_data,
                     )
 
+    # 动态设置类名
     FileBlockSupportFormatter.__name__ = (
         f"FileBlockSupport{base_formatter_class.__name__}"
     )
@@ -271,11 +282,10 @@ def _create_file_block_support_formatter(
 def _strip_top_level_message_name(
     messages: list[dict],
 ) -> list[dict]:
-    """Strip top-level `name` from OpenAI chat messages.
+    """从 OpenAI 聊天消息中移除顶层的 `name` 字段。
 
-    Some strict OpenAI-compatible backends reject `messages[*].name`
-    (especially for assistant/tool roles) and may return 500/400 on
-    follow-up turns. Keep function/tool names unchanged.
+    一些严格兼容 OpenAI 的后端会拒绝 `messages[*].name`（特别是对于助理或工具角色），
+    并可能在后续轮次中返回 500/400 错误。函数/工具名称字段应保持不变。
     """
     for message in messages:
         message.pop("name", None)
@@ -285,32 +295,31 @@ def _strip_top_level_message_name(
 def create_model_and_formatter(
     agent_id: Optional[str] = None,
 ) -> Tuple[ChatModelBase, FormatterBase]:
-    """Factory method to create model and formatter instances.
+    """创建聊天模型和格式化器实例的工厂方法。
 
-    This method handles both local and remote models, selecting the
-    appropriate chat model class and formatter based on configuration.
+    该方法处理本地和远程模型，并根据配置选择合适的模型类和格式化器。
 
-    Args:
-        agent_id: Optional agent ID to load agent-specific model config.
-            If None, tries to get from context, then falls back to global.
+    参数:
+        agent_id: 可选的智能体 ID，用于加载特定于智能体的模型配置。
+            如果为 None，则尝试从上下文中获取，最后回退到全局配置。
 
-    Returns:
-        Tuple of (model_instance, formatter_instance)
+    返回:
+        (模型实例, 格式化器实例) 的元组
 
-    Example:
+    示例:
         >>> model, formatter = create_model_and_formatter()
     """
     from ..app.agent_context import get_current_agent_id
     from ..config.config import load_agent_config
 
-    # Determine agent_id (parameter > context > None)
+    # 确定 agent_id（优先级：参数 > 上下文 > None）
     if agent_id is None:
         try:
             agent_id = get_current_agent_id()
         except Exception:
             pass
 
-    # Try to get agent-specific model first
+    # 优先尝试获取特定于智能体的模型配置
     model_slot = None
     if agent_id:
         try:
@@ -319,16 +328,17 @@ def create_model_and_formatter(
         except Exception:
             pass
 
-    # Create chat model from agent-specific or global config
+    # 根据配置创建聊天模型
     if model_slot and model_slot.provider_id and model_slot.model:
-        # Use agent-specific model
+        # 使用特定于智能体的模型
         manager = ProviderManager.get_instance()
         provider = manager.get_provider(model_slot.provider_id)
         if provider is None:
             raise ValueError(
-                f"Provider '{model_slot.provider_id}' not found.",
+                f"找不到供应商 '{model_slot.provider_id}'。",
             )
         if provider.is_local:
+            # 创建本地模型实例
             from agentscope.model import create_local_chat_model
 
             model = create_local_chat_model(
@@ -337,19 +347,20 @@ def create_model_and_formatter(
                 generate_kwargs={"max_tokens": None},
             )
         else:
+            # 获取远程模型实例
             model = provider.get_chat_model_instance(model_slot.model)
         provider_id = model_slot.provider_id
     else:
-        # Fallback to global active model
+        # 回退到全局激活的模型
         model = ProviderManager.get_active_chat_model()
         provider_id = (
             ProviderManager.get_instance().get_active_model().provider_id
         )
 
-    # Create the formatter based on the real model class
+    # 根据实际的模型类创建格式化器
     formatter = _create_formatter_instance(model.__class__)
 
-    # Wrap with retry logic for transient LLM API errors
+    # 包装模型，添加 Token 记录和重试逻辑（处理瞬时网络/API 错误）
     wrapped_model = TokenRecordingModelWrapper(provider_id, model)
     wrapped_model = RetryChatModel(wrapped_model)
 
@@ -359,22 +370,22 @@ def create_model_and_formatter(
 def _create_formatter_instance(
     chat_model_class: Type[ChatModelBase],
 ) -> FormatterBase:
-    """Create a formatter instance for the given chat model class.
+    """为给定的聊天模型类创建格式化器实例。
 
-    The formatter is enhanced with file block support for handling
-    file outputs in tool results.
+    该格式化器已增强了对文件块的支持，以便处理工具结果中的文件输出。
 
-    Args:
-        chat_model_class: The chat model class
+    参数:
+        chat_model_class: 聊天模型类
 
-    Returns:
-        Formatter instance with file block support
+    返回:
+        支持文件块的格式化器实例
     """
     base_formatter_class = _get_formatter_for_chat_model(chat_model_class)
     formatter_class = _create_file_block_support_formatter(
         base_formatter_class,
     )
     kwargs: dict[str, Any] = {}
+    # OpenAI 格式化器特有的参数
     if issubclass(base_formatter_class, OpenAIChatFormatter):
         kwargs["promote_tool_result_images"] = True
     return formatter_class(**kwargs)

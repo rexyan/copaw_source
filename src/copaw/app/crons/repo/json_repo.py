@@ -5,8 +5,8 @@ import json
 import shutil
 from pathlib import Path
 
-from .base import BaseJobRepository
 from ..models import JobsFile
+from .base import BaseJobRepository
 
 
 class JsonJobRepository(BaseJobRepository):
